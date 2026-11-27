@@ -1,4 +1,4 @@
-Contact Physics for F1 25 - Swofty Launcher addon (kizi.ai-tweaks) v1.2.2 - EXPERIMENTAL
+Contact Physics for F1 25 - Swofty Launcher addon (kizi.ai-tweaks) v1.3.3 - EXPERIMENTAL
 ==========================================================================================
 
 Every car-to-car touch gets a rigid-body response: the push comes from both cars' mass and inertia at the point where they
@@ -21,17 +21,24 @@ WHAT IT CHANGES (memory only, nothing on disk)
   Crashes (Realistic / Dramatic / Hollywood; in a race P = next level): touches are always real, the level sets how a
     crash plays out:
     - Flights: a car thrown up at speed (a wheel climbing a wheel, a hop over a nose, a kick) flies on a gravity curve
-      until it lands. The game would press it back onto the road with its full downforce within a tenth of a second.
-    - Slides: a spinning, broken or upside-down car keeps a share of the speed and spin it would lose (the game's tyres
-      keep nearly full grip at any slip angle), so it slides and turns on like a real spun car.
+      until it lands, pressed down by its wings as a real F1 car is (its floor stops working off the road). The game would
+      press it back onto the road with its full downforce within a tenth of a second.
+    - Rollovers: a launched car that rolls keeps rolling in the air (on Dramatic and Hollywood a real launch rolls faster),
+      so it can come down on its side or roof and slide on upside down.
+    - Slides: a spinning, broken or upside-down car loses its speed and spin more slowly (the game's tyres keep nearly
+      full grip at any slip angle), so it slides and turns on like a real spun car - never faster than it started.
     - Rear breaks: a front tyre into another car's rear tyre at speed can break that rear corner (setting); the broken
-      car gets a kick and a snap (it pivots round the broken corner). Rear breaks by the game or Terminal Damage get the
-      snap and the slide too.
+      car gets a kick (small on Realistic) and a snap (it pivots round the broken corner). Rear breaks by the game or
+      Terminal Damage get the snap and the slide too. A break you watch again in a replay does not count again.
     - Wheel over wheel: the car behind is launched. Nose up or sideways a car loses its downforce.
+    - Your reaction after a hit: with "Damage: your car too" on, after an AI car hits you, you can't steer away the turn
+      the hit gave your car for a moment (setting "Damage: your reaction after a hit", off by default; 0.4 s is what AI
+      cars get from AI Driver Behaviour by default; you can still steer into it). Off = a short twist instead.
   Walls: cars scrape along walls (friction) and barriers absorb most of a hit's energy (no pinball rebound).
   Energy-based wing damage: hard car-to-car hits add front-wing damage that grows with the energy of the hit.
   Punctures: a hard hit at a tyre can give it a puncture, through the game's own puncture function.
-  Loose wheels: a wheel torn off flies free instead of hanging on the game's tethers.
+  Loose wheels: a wheel torn off flies free instead of hanging on the game's tethers, thrown clear of its car as soon
+    as the game has finished making it.
   Suspension after a jump: a car that flies and lands can get one corner of its suspension damaged (or broken), by
     chance; written into the game's own suspension damage counters, up to the game's own breaking point.
   Front suspension: front corners are tougher than the rear (in F1 the rear is the vulnerable end).
@@ -39,7 +46,8 @@ WHAT IT CHANGES (memory only, nothing on disk)
     them as much as you.
   Softening: the two car-to-car contact assist switches (game: on) are set to off.
   AI driving is not in this addon: the AI's reaction after a hit and to a slide is in AI Driver Behaviour (0.2.0 or
-    newer). This addon finds the hits and passes them on; without AI Driver Behaviour there is no reaction hold.
+    newer). This addon finds the hits and passes them on; without AI Driver Behaviour there is no reaction hold. With AI
+    Driver Behaviour 0.4.3 or newer an AI car in a big spin also loses control until it slows or straightens.
   Terminal Damage: this addon has priority over its suspension damage (1.2.2). Its own suspension damage always runs; if
     Terminal Damage's suspension model is on too, both run. A small notice says so once per game start.
   Contact log (testing only, off by default): writes touches to swofty\loader.log and shows crash events on screen.

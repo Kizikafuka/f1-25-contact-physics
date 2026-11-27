@@ -60,6 +60,9 @@ const ClassicPick wheel_push{"subtle", "light", "medium", "extreme"};
 // contact softening off, wall physics on, suspension left to Terminal Damage when its suspension model runs. The old names
 // stay as read-only stand-ins so the code below reads as before.
 SWOFTY_SETTING(bool, your_car, true);
+// 1.3.2: how long after a hit by an AI car you cannot steer away the turn it gave your car (see React). Its own setting: in
+// 1.3.1 it was AI Driver Behaviour's "Reaction: after a hit" for AI cars. Off = the 1.2.6 short twist. 1.3.3: Off by default.
+SWOFTY_SETTING(std::string_view, your_reaction, "off");
 SWOFTY_SETTING(std::string_view, jump, "damage");
 struct Fixed {
     std::string_view v;
@@ -103,17 +106,26 @@ SWOFTY_SETTING(std::string_view, physics_mode, "realistic");
 // the level only changes what happens in a crash:
 //              big-hit  wheel-over-wheel  flight: pop up to /  nose-up downforce  sideways   rear break: snap  kick / launch
 //              bounce   lift x / cap m/s  gravity (see Fly)    (negative = lift)  downforce  yaw (170 km/h)    (m/s up)
-//   realistic  x1       x1   / 5          5 m/s / 9.8 m/s2     0                  30 %       70 deg/s          - / -
-//   dramatic   x1.4     x1.8 / 7          6 m/s / 8.5 m/s2     0                  12 %       150 deg/s         1.8 / 2.7
+//   realistic  x1       x1   / 5          5 m/s / 9.8 m/s2     0                  30 %       70 deg/s          1.0 / -
+//   dramatic   x1.4     x1.8 / 7          6 m/s / 9.8 m/s2     0                  12 %       150 deg/s         1.8 / 2.7
 //   hollywood  x2.2     x3   / 10         8 m/s / 6.5 m/s2     -0.3               5 %        260 deg/s         3.0 / 4.5
 // 1.1.1: flights. A car thrown up at speed now flies on a gravity curve (it was pressed back down by its downforce within
 // 0.1 s), so the lift caps went up; lift below 0 (unverified in the game) only on Hollywood, the curve does the rest.
 // 1.2.0, slides (see Slide): of the speed / yaw rate a sliding or spinning car loses, this share is given back:
 //   realistic 40 / 35 %, dramatic 50 / 55 %, hollywood 65 / 70 % (upside down: 75 % of the speed at every level).
+// 1.2.5, your car feels the hit (see player_jolt): realistic 0.4, dramatic 0.7, hollywood 1.0.
+// 1.2.7: Realistic gets a rear-break kick too (1.0, the old "Small"): a corner that fails at speed is violent, and with the snap
+// alone a broken car hardly moved (1.2.6 test, a 134 km/h break from a 1.5 m/s touch: "no impact at all"). Its launch stays off
+// (launch_up, was 1.5 x kick_up), and so does the jolt of a hard tyre hit that breaks nothing: on Realistic the touch is real.
+// 1.3.0, rollovers (see roll_tick): a launched car that rolls is rolled up to roll_dps in the air - realistic 0 (its own roll
+// only, kept), dramatic 150, hollywood 260 deg/s (the snap rates).
+// 1.3.3, flights fall with gravity plus the wings' downforce (fly_wing x wing_g, see Fly): realistic 1, dramatic 0.5,
+// hollywood 0; Dramatic's gravity 9.8 (was 8.5, less than real: launched cars floated, 1.3.2 test).
 // Read on every touch / tick, so a change (setting or P key) applies at once, even in a race.
 SWOFTY_SETTING(std::string_view, crashes, "dramatic");
 struct Crash {
-    float big_bounce, launch_boost, launch_cap, lift_min, yaw_floor, snap_dps, kick_up, fly_cap, fly_g, slide_keep, spin_keep;
+    float big_bounce, launch_boost, launch_cap, lift_min, yaw_floor, snap_dps, kick_up, fly_cap, fly_g, slide_keep, spin_keep, jolt,
+        launch_up, roll_dps, fly_wing;
 };
 constexpr std::string_view CRASH_LEVELS[3] = {"realistic", "dramatic", "hollywood"};
 std::atomic<int> g_level_key{-1};                  // the P key's choice (until the game closes); -1 = the setting
@@ -125,14 +137,15 @@ std::string_view level_name()
 Crash crash()
 {
     std::string_view v = level_name();
-    return v == "realistic"   ? Crash{1.0f, 1.0f, 5.0f, 0.0f, 0.3f, 70.0f, 0.0f, 5.0f, 9.81f, 0.4f, 0.35f}
-           : v == "hollywood" ? Crash{2.2f, 3.0f, 10.0f, -0.3f, 0.05f, 260.0f, 3.0f, 8.0f, 6.5f, 0.65f, 0.7f}
-                              : Crash{1.4f, 1.8f, 7.0f, 0.0f, 0.12f, 150.0f, 1.8f, 6.0f, 8.5f, 0.5f, 0.55f};
+    return v == "realistic"   ? Crash{1.0f, 1.0f, 5.0f, 0.0f, 0.3f, 70.0f, 1.0f, 5.0f, 9.81f, 0.4f, 0.35f, 0.4f, 0.0f, 0.0f, 1.0f}
+           : v == "hollywood" ? Crash{2.2f, 3.0f, 10.0f, -0.3f, 0.05f, 260.0f, 3.0f, 8.0f, 6.5f, 0.65f, 0.7f, 1.0f, 4.5f, 260.0f, 0.0f}
+                              : Crash{1.4f, 1.8f, 7.0f, 0.0f, 0.12f, 150.0f, 1.8f, 6.0f, 9.81f, 0.5f, 0.55f, 0.7f, 2.7f, 150.0f, 0.5f};
 }
 // Per-level numbers (1.0.1), to tell the levels apart from a log: every touch counts for the level that was on (0-2, 3 =
 // Classic). Printed for a level when P leaves it, and every 5 minutes for all that had touches.
 struct PresetStats {
-    std::atomic<int> touches{0}, breaks{0}, launches{0}, kicks{0}, logged{0}, snaps{0}, blowovers{0}, flights{0}, slides{0};
+    std::atomic<int> touches{0}, breaks{0}, launches{0}, kicks{0}, logged{0}, snaps{0}, blowovers{0}, flights{0}, slides{0},
+        rollovers{0};
     std::atomic<float> closing_sum{0}, closing_max{0}, side_sum{0}, spin_max{0}, aoa_max{0}, fly_max{0}, slide_max{0};
 };
 PresetStats g_pstats[4];
@@ -398,6 +411,17 @@ void apply()
 uintptr_t g_vehicles;                              // vehicle table (index = vehicle id), for car numbers
 uint32_t g_wing_field;                             // vehicle + this = front wing (left / right damage +48h / +4Ch)
 
+// 1.2.7, replays. The game's ReplaySystem* global (found in SWOFTY_ON_LOAD); its +0x20 is 0 in a live session, 1 while the
+// replay opens or closes, 2 playing, 4 paused (as Spectator HUD reads it). In a replay the cars play the recording, so a rear
+// corner "broke" again each time the replay passed the break (1.2.6 log: one break watched 10 times = 10 snaps and traces).
+uintptr_t g_replay_global;
+bool in_replay()
+{
+    uint64_t rs = 0;
+    uint32_t m = 0;
+    return g_replay_global && kizi::read(g_replay_global, rs) && rs && kizi::read(rs + 0x20, m) && m != 0;
+}
+
 struct V3 {
     float x, y, z;
 };
@@ -602,7 +626,7 @@ struct FeedLine {
 std::mutex g_feed_mx;
 FeedLine g_feed[4];
 unsigned g_feed_next;
-void feed(const char *fmt, ...)
+__attribute__((format(printf, 1, 2))) void feed(const char *fmt, ...)
 {
     if (!contact_log.get())
         return;
@@ -737,6 +761,16 @@ void find_ai_hit()
 }
 using AiBrokenFn = void (*)(int idx);           // AI Driver Behaviour 0.3.1: "this AI car's suspension just broke"
 std::atomic<AiBrokenFn> g_ai_broken{nullptr};
+using AiLostFn = void (*)(int idx, int ms);     // AI Driver Behaviour 0.4.2: "this AI car is in a spin it cannot catch"
+std::atomic<AiLostFn> g_ai_lost{nullptr};
+void ai_lost(int idx, int ms)
+{
+    if (!g_ai_lost.load())
+        if (HMODULE m = GetModuleHandleA("kizi_ai_driver_behaviour.dll"))
+            g_ai_lost = reinterpret_cast<AiLostFn>(GetProcAddress(m, "kizi_ai_lost"));
+    if (AiLostFn f = g_ai_lost.load(); f && idx >= 0)
+        f(idx, ms);
+}
 void broken(int idx)
 {
     if (!g_ai_broken.load())
@@ -781,6 +815,14 @@ std::vector<Snap> g_snaps;
 // on the level's gravity curve from the pop (starting at most the level's cap above its speed before the touch) until it
 // lands, at most 2.5 s, by the same 1 ms worker as the spins: only raised back to the curve, never lowered, so the game's own
 // physics (pitch, roll, hitting things) stays. A car that is moved (flashback, restart, reset) leaves the watch.
+// Rollovers (1.3.0). Until 1.2.7 only the vertical speed was kept, and launched cars came down on their wheels. A car thrown up
+// while it rolls (one wheel climbing another car's wheel, off to one side) keeps rolling in the air: nothing touches it, so its
+// roll rate stays. So from the pop the roll rate along the car's own forward axis (angular velocity +0x210 . forward +0x1b0) is
+// followed for 0.15 s while the push still builds it, then kept until the car lands: only raised back, never lowered, and let
+// go for good when something stops it suddenly or turns it back (a wheel or the body on the road, another car, a wall). A car
+// rolling under 20 deg/s by then is left alone. On Dramatic and Hollywood a real launch (pop from 1.5 m/s, full from 4 m/s) is
+// rolled up to the level's roll rate over 0.1 s (150 / 260 deg/s; Realistic keeps its own), so it can come down on its side or
+// its roof - where the slide (upside down: 75 % of the speed) carries it on, like Zhou at Silverstone 2022.
 struct Fly {
     uint64_t veh, body;
     float base, anchor;                            // vertical speed before the touch; where the curve starts (m/s)
@@ -789,6 +831,12 @@ struct Fly {
     DWORD armed, start, last_t;
     int held;                                      // ticks that put the car back on the curve
     bool flying;
+    float roll_want, roll_from, roll_goal, roll_prev;   // 1.3.0: roll rates (rad/s, signed): followed, at the decision, kept, last
+    float roll_deg, land_up;                       // degrees rolled in the air; the car's up.y when it came down (1 = on its wheels)
+    float land_left, land_fwd;                     // 1.3.3: and its left / forward axes' y (rolled over / nose or tail down)
+    double pop_s, roll_s;                          // steady clock at the pop, at the last roll tick (s)
+    int roll_phase, roll_held;                     // 0 following the push, 1 kept, 2 let go / not rolling; ticks raised back
+    float g;                                       // 1.3.3: how fast it falls (m/s2): gravity plus its wings' downforce
 };
 std::vector<Fly> g_flies;
 std::atomic<int> g_flight_n{0}, g_fly_held{0};
@@ -811,6 +859,63 @@ void arm_flight(uint64_t veh, DWORD now)            // on_record, g_spin_mx held
     f.veh = veh, f.body = b, f.base = v[1], f.armed = f.last_t = now, f.kmh = len({v[0], v[1], v[2]}) * 3.6f;
     memcpy(f.last_pos, p, 12);
     g_flies.push_back(f);
+}
+
+// 1.3.3: the wings' downforce in the air (m/s2). The floor stops working off the road, the wings do not: about 40 % of an F1
+// car's downforce, and the whole of it equals the car's weight at about 180 km/h (so 2.0 m/s2 at 130 km/h, 7.6 at 250).
+float wing_g(float kmh) { return std::min(15.0f, 0.4f * 9.81f * (kmh / 180.0f) * (kmh / 180.0f)); }
+
+// 1.3.0: the car's roll rate (rad/s, along its own forward axis) and that axis
+bool roll_of(uint64_t body, float &roll, float fw[3], float w[3])
+{
+    if (!kizi::read(body + 0x210, w, 12) || !kizi::read(body + 0x1b0, fw, 12) || !std::isfinite(w[0]) || !std::isfinite(w[2]))
+        return false;
+    roll = w[0] * fw[0] + w[1] * fw[1] + w[2] * fw[2];
+    return true;
+}
+
+// One 1 ms tick of a flying car's roll (fly_tick, g_spin_mx held). Timed by the steady clock: GetTickCount moves in 16 ms
+// steps, and a ramp in such steps could look like a sudden stop when the physics step wrote over one of them.
+void roll_tick(Fly &f, const Crash &c, double now_s)
+{
+    float roll = 0, fw[3], w[3];
+    if (f.roll_phase == 2 || !roll_of(f.body, roll, fw, w))
+        return;
+    float age = float(now_s - f.pop_s) * 1000.0f, dt = std::clamp(float(now_s - f.roll_s), 0.0f, 0.1f);
+    f.roll_s = now_s;
+    f.roll_deg += std::fabs(roll) * dt * 57.2958f;
+    bool stopped = roll * f.roll_prev < 0 || std::fabs(f.roll_prev) - std::fabs(roll) > 0.3f;   // turned back, or hit something
+    if (f.roll_phase == 0) {                       // the push still builds the roll: follow it
+        if (stopped && std::fabs(f.roll_prev) > 0.35f) {
+            f.roll_phase = 2;
+            return;
+        }
+        if (std::fabs(roll) > std::fabs(f.roll_want) && roll * f.roll_want >= 0)
+            f.roll_want = roll;
+        f.roll_prev = roll;
+        if (age < 150.0f)
+            return;
+        if (std::fabs(roll) < 0.35f || roll * f.roll_want <= 0) {   // under 20 deg/s, or turned back: nothing to keep
+            f.roll_phase = 2;
+            return;
+        }
+        float boost = c.roll_dps / 57.2958f * std::clamp((f.pop - 1.5f) / 2.5f, 0.0f, 1.0f);
+        f.roll_goal = roll > 0 ? std::max(roll, boost) : std::min(roll, -boost);
+        f.roll_from = roll, f.roll_phase = 1;
+        return;
+    }
+    if (stopped) {
+        f.roll_phase = 2;
+        return;
+    }
+    float ramp = std::min(1.0f, (age - 150.0f) / 100.0f);
+    float want = f.roll_from + (f.roll_goal - f.roll_from) * ramp;
+    if (std::fabs(roll) < std::fabs(want) - 0.02f) {
+        float d = want - roll, nw[3] = {w[0] + d * fw[0], w[1] + d * fw[1], w[2] + d * fw[2]};
+        if (kizi::write(f.body + 0x210, nw, 12))
+            roll = want, f.roll_held++;
+    }
+    f.roll_prev = roll;
 }
 
 void lift_noted(uint64_t body, float dv)            // our impulse threw this car up by dv m/s; g_spin_mx held
@@ -847,18 +952,32 @@ void fly_tick(DWORD t, std::vector<std::pair<Fly, bool>> &done)
             bool popped = v[1] - f.base >= 1.5f && kizi::read(f.body + 0x1a0, up, 12) &&
                           v[0] * up[0] + v[1] * up[1] + v[2] * up[2] >= 1.0f;
             if (kicked || popped) {
-                float from = kicked ? std::max(v[1], f.base + 0.9f * f.kick) : v[1];
+                // 1.3.3: the curve starts from the speed the car really has. Until 1.3.2 a kicked car started from 90 % of all our
+                // pushes (a launch plus the tyre rub: 3.0 m/s on a 1.6 m/s touch, the car itself rose at 1.6) and was raised to
+                // that: it floated. It also falls with its wings' downforce (only right way up; on its side or roof they don't
+                // push it down).
+                float from = v[1], u[3];
+                f.g = c.fly_g + c.fly_wing * wing_g(f.kmh) * (kizi::read(f.body + 0x1a0, u, 12) ? std::max(0.0f, u[1]) : 1.0f);
                 f.flying = true, f.start = t, f.anchor_s = now_s, f.anchor = std::min(from, f.base + c.fly_cap);
                 f.y0 = f.y_max = p[1], f.pop = v[1] - f.base;
+                float fw[3], w[3];                 // 1.3.0: the roll at the pop
+                f.land_up = 1.0f, f.roll_phase = roll_of(f.body, f.roll_want, fw, w) ? 0 : 2, f.roll_prev = f.roll_want;
+                f.pop_s = f.roll_s = now_s;
             }
             ++it;
             continue;
         }
         f.y_max = std::max(f.y_max, p[1]);
         f.pop = std::max(f.pop, v[1] - f.base);
-        float want = f.anchor - c.fly_g * float(now_s - f.anchor_s);
+        float want = f.anchor - f.g * float(now_s - f.anchor_s);
         bool falling = want < f.base;              // past the top of the curve
         DWORD age = t - f.start;
+        roll_tick(f, c, now_s);                    // 1.3.0
+        float up[3], lf[3], fw[3];
+        if (kizi::read(f.body + 0x1a0, up, 12) && std::isfinite(up[1]))
+            f.land_up = up[1];                     // how it lies when the flight ends
+        if (kizi::read(f.body + 0x190, lf, 12) && kizi::read(f.body + 0x1b0, fw, 12) && std::isfinite(lf[1]) && std::isfinite(fw[1]))
+            f.land_left = lf[1], f.land_fwd = fw[1];
         if (falling && v[1] > want + 1.5f && age > 120) {
             done.push_back({f, true});             // the road (or a car) stopped the fall: landed
             it = g_flies.erase(it);
@@ -877,6 +996,8 @@ void fly_tick(DWORD t, std::vector<std::pair<Fly, bool>> &done)
     }
 }
 
+std::atomic<int> g_rollovers{0}, g_rolls_kept{0};
+std::atomic<float> g_roll_max{0};
 void flight_done(const Fly &f, bool landed)        // spin_worker, after the lock
 {
     float secs = float(f.last_t - f.start) / 1000.0f, high = f.y_max - f.y0;
@@ -887,12 +1008,31 @@ void flight_done(const Fly &f, bool landed)        // spin_worker, after the loc
     PresetStats &ps = g_pstats[preset_index()];
     ps.flights++;
     add_max(ps.fly_max, high);
-    if (high >= 0.5f || (contact_log.get() && high >= 0.05f))
+    // 1.3.0: how far it rolled and how it came down (up.y: over 0.5 on its wheels, under -0.5 on its roof, else on its side)
+    // 1.3.3: rolled over = on its roof, or on its side (left axis 45 deg or more off level); nose or tail first is not a rollover
+    // (1.3.2 log: a car blown over nose up 66 deg was counted as one, "came down on its side", after 2 deg of roll)
+    bool over = f.land_up <= -0.5f || std::fabs(f.land_left) >= 0.7f;
+    const char *lies = f.land_up <= -0.5f              ? "its roof"
+                       : std::fabs(f.land_left) >= 0.7f ? "its side"
+                       : f.land_fwd >= 0.7f             ? "its tail (nose up)"
+                       : f.land_fwd <= -0.7f            ? "its nose"
+                                                        : "its wheels";
+    char roll[96] = "";
+    if (f.roll_deg >= 30.0f || f.land_up < 0.5f)
+        snprintf(roll, sizeof roll, ", rolled %.0f deg (kept %d time(s)), came down on %s", double(f.roll_deg), f.roll_held, lies);
+    if (f.roll_held)
+        g_rolls_kept++;
+    add_max(g_roll_max, f.roll_deg);
+    if (over)
+        g_rollovers++, ps.rollovers++;
+    if (high >= 0.5f || f.land_up < 0.5f || f.roll_deg >= 30.0f || (contact_log.get() && high >= 0.05f))
         swofty::log("[ai-tweaks] flight: car %d (%s) popped %.1f m/s at %.0f km/h -> %.2f m high, %.2f s in the air%s, put back on "
-                    "the curve %d time(s) (crashes %.*s)", car_id(f.veh), human(f.veh) ? "YOU" : "AI", double(f.pop),
-                    double(f.kmh), double(high), double(secs), landed ? "" : " (no landing seen)", f.held,
+                    "the curve %d time(s)%s (crashes %.*s)", car_id(f.veh), human(f.veh) ? "YOU" : "AI", double(f.pop),
+                    double(f.kmh), double(high), double(secs), landed ? "" : " (no landing seen)", f.held, roll,
                     int(level_name().size()), level_name().data());
-    if (high >= 0.15f)
+    if (over)
+        feed("%s ROLLED %.0f DEG  ON %s", car_tag(f.veh).s, double(f.roll_deg), f.land_up <= -0.5f ? "ITS ROOF" : "ITS SIDE");
+    else if (high >= 0.15f)
         feed("%s FLEW %.1f M HIGH  %.1f S", car_tag(f.veh).s, double(high), double(secs));
 }
 // Slides (1.2.0). In the game a sliding or spinning car stops far too soon. In the 1.1.1 log a broken AI car went from 136
@@ -913,8 +1053,13 @@ struct Slide {
     float sp, w;                                   // horizontal speed (m/s) and yaw rate (rad/s) after the last tick
     float kmh0, dist, turns, sp_given, w_given, last_pos[3];
     DWORD start, end, calm, broken_until;          // calm: straight again since (0 = sliding)
-    double win_s;                                  // 1.2.1 replay check: window start, position then, travel by the speed
-    float win_pos[2], win_travel[2];
+    double gb_s;                                   // 1.2.6: start of the current give-back step (sp / w are its start values)
+    float sp0, w0;                                 // 1.2.6: speed at the start, top spin in the first second: never more
+    int idx;                                       // vehicle id; ai: an AI car (1.2.3: told when it has lost the car)
+    bool ai;
+    DWORD lost_t;
+    double win_s;                                  // 1.2.1 replay check: window start, position then, travel by the speed,
+    float win_pos[2], win_travel[2], win_path;     // 1.2.4: and the path the car took in it
 };
 std::vector<Slide> g_slides;
 std::atomic<int> g_slide_n{0};
@@ -922,6 +1067,8 @@ std::atomic<float> g_slide_far{0}, g_slide_turns{0};
 
 void arm_slide(uint64_t veh, uint64_t body, DWORD broken_ms)   // g_spin_mx held
 {
+    if (in_replay())
+        return;                                    // 1.2.7: a replay plays the recording
     DWORD now = GetTickCount();
     for (auto &sl : g_slides)
         if (sl.body == body) {
@@ -933,11 +1080,12 @@ void arm_slide(uint64_t veh, uint64_t body, DWORD broken_ms)   // g_spin_mx held
     if (!body || !kizi::read(body + 0x190, b, sizeof b) || !std::isfinite(b[36]) || !std::isfinite(b[38]))
         return;
     Slide sl{};
-    sl.veh = veh, sl.body = body, sl.start = now, sl.last_s = clock_s();
+    sl.veh = veh, sl.body = body, sl.start = now, sl.last_s = clock_s(), sl.idx = car_id(veh), sl.ai = !human(veh);
     sl.sp = std::hypot(b[36], b[38]), sl.w = b[33], sl.kmh0 = sl.sp * 3.6f;
     sl.last_pos[0] = b[12], sl.last_pos[1] = b[13], sl.last_pos[2] = b[14];
     sl.win_s = sl.last_s, sl.win_pos[0] = b[12], sl.win_pos[1] = b[14];
     sl.broken_until = broken_ms ? (now + broken_ms) | 1 : 0;
+    sl.gb_s = sl.last_s, sl.sp0 = sl.sp, sl.w0 = std::fabs(sl.w);
     g_slides.push_back(sl);
 }
 
@@ -963,24 +1111,31 @@ void slide_tick(DWORD t, std::vector<Slide> &done)
             continue;
         }
         sl.last_pos[0] = b[12], sl.last_pos[1] = b[13], sl.last_pos[2] = b[14];
-        sl.dist += moved, sl.turns += std::fabs(w) * dt / 6.2832f;
+        sl.turns += std::fabs(w) * dt / 6.2832f;
         // 1.2.1: a replay or a flashback rewind moves cars without the physics; over 0.1 s the travel then no longer matches the
         // speed (much farther, or backwards: the 1.2.0 log had "190 m in 0.8 s" slides). Such a car is dropped, not logged.
-        sl.win_travel[0] += vx * dt, sl.win_travel[1] += vz * dt;
+        // 1.2.4: a replay also jitters the position between ticks (the 1.2.3 log: 5 replays of one 62 m slide logged as 207 -
+        // 264 m, same start speed and time): the path over the window is then far longer than the straight line, so that drops
+        // it too, and the distance is now counted per window (the straight line), which jitter cannot inflate.
+        sl.win_travel[0] += vx * dt, sl.win_travel[1] += vz * dt, sl.win_path += moved;
         if (now_s - sl.win_s >= 0.1) {
             float ex = sl.win_travel[0], ez = sl.win_travel[1], dx = b[12] - sl.win_pos[0], dz = b[14] - sl.win_pos[1];
             float el = std::hypot(ex, ez), dl = std::hypot(dx, dz);
-            if (dl > 2.0f * el + 1.0f || (el > 2.0f && dx * ex + dz * ez < 0)) {
+            if (dl > 2.0f * el + 1.0f || (el > 2.0f && dx * ex + dz * ez < 0) || sl.win_path > 2.0f * dl + 1.0f) {
                 it = g_slides.erase(it);
                 continue;
             }
+            sl.dist += dl;
             sl.win_s = now_s, sl.win_pos[0] = b[12], sl.win_pos[1] = b[14], sl.win_travel[0] = sl.win_travel[1] = 0;
+            sl.win_path = 0;
         }
         float fx = b[8], fz = b[10], fl = std::hypot(fx, fz), ul = len({b[4], b[5], b[6]});
         float slip = fl > 0.3f && sp > 1.0f ? std::acos(std::clamp((vx * fx + vz * fz) / (sp * fl), -1.0f, 1.0f)) * 57.2958f
                                             : 0.0f;
         bool flip = ul > 0.5f && b[5] / ul < 0.2f, broken = sl.broken_until && int(sl.broken_until - t) > 0;
         bool sliding = sp >= 8.3f && (slip >= 15.0f || std::fabs(w) >= 0.8f || flip || broken);
+        if (int(t - sl.start) < 1000)
+            sl.w0 = std::max(sl.w0, std::fabs(w));
         if (!sliding || int(t - sl.start) > 10000) {
             if (!sl.calm)
                 sl.calm = t ? t : 1;
@@ -990,22 +1145,37 @@ void slide_tick(DWORD t, std::vector<Slide> &done)
                 it = g_slides.erase(it);
                 continue;
             }
+            sl.sp = sp, sl.w = w, sl.gb_s = now_s;   // not sliding just now: the next step starts from here
         } else {
             sl.calm = 0;
-            float keep = flip ? 0.75f : c.slide_keep, lost = sl.sp - sp;
-            if (lost > 0 && lost < 0.3f + 40.0f * dt && sp > 0.5f) {   // grip, gravel, scraping, brakes - not an impact
-                float k = (sp + keep * lost) / sp, nx = vx * k, nz = vz * k;
-                if (kizi::write(sl.body + 0x220, &nx, 4) && kizi::write(sl.body + 0x228, &nz, 4))
-                    sl.sp_given += keep * lost, sp += keep * lost;
+            // 1.2.3: an AI car in a spin it cannot catch (30 deg or more, or turning 70 deg/s or more) has lost the car: AI Driver
+            // Behaviour holds its steering until 0.3 s after the last of these calls (its "lost control", Russell at Silverstone)
+            if (sl.ai && !flip && (slip >= 30.0f || std::fabs(w) >= 1.2f) && int(t - sl.lost_t) >= 100) {
+                sl.lost_t = t;
+                ai_lost(sl.idx, 300);
             }
-            float wl = std::fabs(sl.w) - std::fabs(w);
-            if (!flip && wl > 0 && w * sl.w > 0 && wl < 2.0f + 60.0f * dt) {   // the spin slowing down - not an impact
-                float nw = w + (w > 0 ? c.spin_keep : -c.spin_keep) * wl;
-                if (kizi::write(sl.body + 0x214, &nw, 4))
-                    sl.w_given += c.spin_keep * wl, w = nw;
+            // 1.2.6: the give-back works in 50 ms steps, and never above where the step began, the slide's first speed or its top
+            // spin of the first second. 1.2.3 - 1.2.5 compared every 1 ms tick: each tiny drop was partly given back and each rise
+            // kept, so a shaking car (a wheel trapped under it) was wound up like a ratchet - your car spun up from 150 to 510 deg/s
+            // at 55 km/h, 5.7 turns ("infinite spin").
+            if (now_s - sl.gb_s >= 0.05) {
+                float step = float(now_s - sl.gb_s);
+                float keep = flip ? 0.75f : c.slide_keep, lost = sl.sp - sp;
+                if (lost > 0 && lost < 0.5f + 40.0f * step && sp > 0.5f) {   // grip, gravel, scraping, brakes - not an impact
+                    float to = std::min(sp + keep * lost, sl.sp0), k = to / sp, nx = vx * k, nz = vz * k;
+                    if (k > 1.0f && kizi::write(sl.body + 0x220, &nx, 4) && kizi::write(sl.body + 0x228, &nz, 4))
+                        sl.sp_given += to - sp, sp = to;
+                }
+                float wl = std::fabs(sl.w) - std::fabs(w);
+                if (!flip && wl > 0 && w * sl.w > 0 && wl < 2.0f + 60.0f * step) {   // the spin slowing down - not an impact
+                    float mag = std::min(std::fabs(w) + c.spin_keep * wl, sl.w0), nw = w > 0 ? mag : -mag;
+                    if (mag > std::fabs(w) && kizi::write(sl.body + 0x214, &nw, 4))
+                        sl.w_given += mag - std::fabs(w), w = nw;
+                }
+                sl.sp = sp, sl.w = w, sl.gb_s = now_s;
             }
         }
-        sl.sp = sp, sl.w = w, sl.last_s = now_s;
+        sl.last_s = now_s;
         ++it;
     }
 }
@@ -1026,6 +1196,131 @@ void slide_done(const Slide &sl)                   // spin_worker, after the loc
                     double(sl.sp_given * 3.6f), double(sl.w_given * 57.2958f), int(level_name().size()), level_name().data());
     if (sl.dist >= 25.0f)
         feed("%s SLID %.0f M  %.1f S  %.1f TURNS", car_tag(sl.veh).s, double(sl.dist), double(secs), double(sl.turns));
+}
+// Your car feels the hit (1.2.5). An AI car that is hit visibly turns and drifts off line: AI Driver Behaviour freezes its
+// steering for a human-like 0.4 s, so the push and twist of the hit play out before it corrects. Your car only got the bare
+// impulse, and you caught it at once, so a touch hardly moved you (1.2.x logs, light side-by-side touches at ~3 km/h
+// closing: the AI car +15 km/h sideways and +50 deg/s of spin, yours about +1 km/h and nothing). With "your car too" on,
+// on the first record of a touch with an AI car your car gets the twist a hit gives a car whose driver has not reacted yet:
+// d_omega = k x 0.3 x (r x J).up (J = the closing speed along the contact normal, r = contact point - your car, as
+// Classic's contact spin), at least k x 0.3 rad/s from 1 m/s closing, held against your counter-steer for 0.25 s while it
+// fades (Classic's 1 ms hold), then the car is yours. k from the Crashes level. Called inside on_record.
+// 1.2.6: half that (x 0.15) and at most k rad/s (Realistic 23, Dramatic 40, Hollywood 57 deg/s); 1.2.5 gave up to 115 deg/s,
+// and a 6 km/h touch threw your car 87 km/h sideways.
+std::atomic<int> g_jolts{0};
+std::atomic<float> g_jolt_max{0};
+
+// Equal hit reaction (1.3.1). The 1.2.5 / 1.2.6 twist was a fixed-size stand-in for what AI Driver Behaviour does to an AI car:
+// it keeps the AI's steering where it was for 0.4 s after a hit (its "Reaction: after a hit"), so the push and turn of the hit
+// play out before the AI corrects. Your car got the same physics, but you counter-steered at once, so the same touches moved you
+// about half as much (1.2.6 log, 8 touches you vs AI at 6 - 20 km/h closing: the AI car 13 km/h sideways and 46 deg/s of spin
+// at the peak, yours 7 km/h and 31 deg/s). Now your car gets a hold of its own ("Damage: your reaction after a hit": 0.1 - 0.6
+// s, 0.4 s as AI Driver Behaviour's default for AI cars, or scaled with the hit as its Scaled; off by default): for the first 80 ms,
+// before anyone can react, the turn the hit gives your car is measured; for the rest of that time your steering cannot take it
+// away. The turn fades out as an AI car's would with its steering held, and you can always steer further into it. At least the
+// old small twitch (7 / 12 / 17 deg/s from 1 m/s closing), at most 115 deg/s. Off: the 1.2.6 twist. 1.3.1 took the time from
+// AI Driver Behaviour's setting for AI cars; 1.3.2 keeps the two apart, so your car can be set on its own.
+struct React {
+    uint64_t body;
+    float w0, sign, least;                         // your yaw rate before the touch; the way the push turns you; the least turn
+    float dev_p, dev_n, size;                      // the largest turn each way in the first 80 ms; the turn kept (rad/s)
+    double t0;                                     // steady clock at the touch
+    float hold;                                    // s: from "your reaction after a hit"
+    bool kept;                                     // measured, now kept
+};
+std::vector<React> g_reacts;                       // g_spin_mx
+std::atomic<DWORD> g_react_ms{0};                  // longest hold given (logged every 30 s)
+std::atomic<int> g_react_held{0};                  // your corrections held back (logged every 30 s)
+
+// Your car's hold for this hit (ms), 0 = Off. Scaled as AI Driver Behaviour's: 0.1 s at 1 m/s closing or less to 1.0 s at 10 m/s.
+DWORD react_ms(float impact)
+{
+    std::string_view v = your_reaction.get();
+    if (v == "scaled") {
+        float t = std::clamp((impact - 1.0f) / 9.0f, 0.0f, 1.0f);
+        return DWORD(100.0f + 900.0f * t * t * (3.0f - 2.0f * t));
+    }
+    return v == "0.1" ? 100 : v == "0.2" ? 200 : v == "0.3" ? 300 : v == "0.4" ? 400 : v == "0.6" ? 600 : 0;
+}
+
+void react_tick(double now_s)                      // spin_worker, every 1 ms, g_spin_mx held
+{
+    for (auto it = g_reacts.begin(); it != g_reacts.end();) {
+        React &r = *it;
+        float age = float(now_s - r.t0), w = 0;
+        if (age >= r.hold || !kizi::read(r.body + 0x214, w) || !std::isfinite(w)) {
+            it = g_reacts.erase(it);
+            continue;
+        }
+        float d = w - r.w0;
+        if (!r.kept) {                             // the hit's own turn, before anyone can react
+            r.dev_p = std::max(r.dev_p, d), r.dev_n = std::max(r.dev_n, -d);
+            if (age < 0.08f) {
+                ++it;
+                continue;
+            }
+            float dev = std::max(r.dev_p, r.dev_n);
+            if (dev >= r.least)
+                r.sign = r.dev_p >= r.dev_n ? 1.0f : -1.0f;   // the way the physics turned you; else the way the push does
+            r.size = std::min(std::max(dev, r.least), 2.0f), r.kept = true;
+            add_max(g_jolt_max, r.size);
+            if (r.size < 0.02f) {
+                it = g_reacts.erase(it);
+                continue;
+            }
+        }
+        float want = r.size * (1.0f - age / r.hold);
+        if (d * r.sign < want) {
+            float to = r.w0 + r.sign * want;
+            if (kizi::write(r.body + 0x214, &to, 4))
+                g_react_held++;
+        }
+        ++it;
+    }
+}
+
+void player_jolt(uint64_t contact, uint64_t you, uint64_t other, DWORD now, float impact)   // on_record, g_spin_mx held
+{
+    float k = crash().jolt;
+    uint64_t bu = body_of(you), bo = body_of(other);
+    float pt[3], nr[3], vu[3], vo[3], pu[3], w = 0;
+    if (k <= 0 || impact < 0.5f || !bu || !bo || !kizi::read(contact + 0x70, pt, 12) || !kizi::read(contact + 0x80, nr, 12) ||
+        !kizi::read(bu + 0x220, vu, 12) || !kizi::read(bo + 0x220, vo, 12) || !kizi::read(bu + 0x1c0, pu, 12) ||
+        !kizi::read(bu + 0x214, w))
+        return;
+    V3 n{nr[0], nr[1], nr[2]}, r{pt[0] - pu[0], pt[1] - pu[1], pt[2] - pu[2]};
+    float nl = len(n);
+    if (nl < 0.5f || nl > 2.0f || len(r) > 6.0f)
+        return;                                    // no usable normal, or the point is not at your car
+    n = {n.x / nl, n.y / nl, n.z / nl};
+    float rn = dot({vu[0] - vo[0], vu[1] - vo[1], vu[2] - vo[2]}, n);
+    V3 j{-rn * n.x, -rn * n.y, -rn * n.z};         // the push on your car, against your approach
+    float yaw = r.z * j.x - r.x * j.z;             // (r x J) . up (y up)
+    float dw = std::clamp(k * 0.15f * yaw, -k, k), tmin = impact >= 1.0f ? k * 0.3f : 0.0f;
+    if (DWORD ms = react_ms(impact)) {             // 1.3.1: a reaction delay like an AI car's (see React)
+        float side = yaw != 0 ? yaw : r.z * n.x - r.x * n.z;
+        g_reacts.erase(std::remove_if(g_reacts.begin(), g_reacts.end(), [&](const React &x) { return x.body == bu; }),
+                       g_reacts.end());
+        React x{};
+        x.body = bu, x.w0 = w, x.sign = side >= 0 ? 1.0f : -1.0f, x.least = tmin, x.t0 = clock_s(), x.hold = float(ms) / 1000.0f;
+        g_reacts.push_back(x);
+        g_jolts++;
+        if (ms > g_react_ms)
+            g_react_ms = ms;
+        return;
+    }
+    if (tmin > 0 && std::fabs(dw) < tmin) {
+        float side = yaw != 0 ? yaw : r.z * n.x - r.x * n.z;   // the direction the push turns the car
+        dw = side >= 0 ? tmin : -tmin;
+    }
+    if (std::fabs(dw) < 0.02f)
+        return;
+    g_holds.erase(std::remove_if(g_holds.begin(), g_holds.end(), [&](const Hold &h) { return h.body == bu; }), g_holds.end());
+    g_holds.push_back({bu, w, dw, now});
+    float to = w + dw;
+    kizi::write(bu + 0x214, &to, 4);               // in this physics step; the hold keeps it for 0.25 s
+    g_jolts++;
+    add_max(g_jolt_max, std::fabs(dw));
 }
 std::map<std::pair<uint64_t, uint64_t>, DWORD> g_seen;   // pair -> last record time (a touch = no gap > 300 ms)
 
@@ -1080,6 +1375,8 @@ void on_record(uint64_t contact, uint64_t a, uint64_t b)
             arm_flight(a, now);
         if (!hb || your_car.get())
             arm_flight(b, now);
+        if ((ha || hb) && your_car.get())          // 1.2.5: your car feels the hit too
+            player_jolt(contact, ha ? a : b, ha ? b : a, now, impact);
     }
     if (float pc = puncture_chance(); pc > 0) {
         float pt[3], va2[3], vb2[3];
@@ -1194,6 +1491,9 @@ void on_record(uint64_t contact, uint64_t a, uint64_t b)
 }
 
 // Keeps each extra spin alive while it fades (the AI counter-steers within a few physics steps).
+void throw_tick();                                 // 1.2.7, loose wheels (below)
+bool throws_waiting();
+
 void spin_worker()
 {
     bool idle = true;
@@ -1207,13 +1507,15 @@ void spin_worker()
         for (auto &sl : slid)
             slide_done(sl);
         slid.clear();
+        throw_tick();                                // 1.2.7: loose wheels waiting to be thrown clear (own lock)
         std::lock_guard<std::mutex> lock(g_spin_mx);
         // 1.1.1: the time is read under the lock. Entries are stamped under it too, so none is newer than t (read before the
         // lock, a snap made meanwhile could look 49 days old and was dropped at once).
         DWORD t = GetTickCount();
-        idle = g_holds.empty() && g_snaps.empty() && g_flies.empty() && g_slides.empty();
+        idle = g_holds.empty() && g_snaps.empty() && g_flies.empty() && g_slides.empty() && !throws_waiting() && g_reacts.empty();
         fly_tick(t, done);
         slide_tick(t, slid);
+        react_tick(clock_s());                     // 1.3.1
         for (auto it = g_snaps.begin(); it != g_snaps.end();) {
             DWORD age = t - it->start;
             if (age >= 900) {
@@ -1491,15 +1793,16 @@ int td_option(const std::string &s, size_t from, const char *key)
         ;
     return c < s.size() && s[c] >= '0' && s[c] <= '9' ? s[c] - '0' : -1;
 }
-void read_td_settings()
+// Swofty's settings.json (every addon's settings, as the launcher keeps them), "" if not readable; from = the path read
+std::string swofty_settings(std::string &from)
 {
     char dll[MAX_PATH] = {}, exe[MAX_PATH] = {};
     HMODULE self = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&read_td_settings), &self);
+                       reinterpret_cast<LPCSTR>(&swofty_settings), &self);
     GetModuleFileNameA(self, dll, MAX_PATH);
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string a(dll), b(exe), text, from;
+    std::string a(dll), b(exe), text;
     for (int up = 0; up < 4 && a.rfind('\\') != std::string::npos; up++)   // ...\swofty\addons\<id>\native\<dll> -> ...\swofty
         a.resize(a.rfind('\\'));
     if (b.rfind('\\') != std::string::npos)
@@ -1516,6 +1819,12 @@ void read_td_settings()
             break;
         }
     }
+    return text;
+}
+
+void read_td_settings()
+{
+    std::string from, text = swofty_settings(from);
     size_t td = text.find("\"nick.terminal-damage-probe\"");
     if (td == std::string::npos) {
         swofty::log("[ai-tweaks] Terminal Damage: %s - rear breaks are done here", text.empty() ? "Swofty's settings.json not readable"
@@ -1796,7 +2105,7 @@ std::atomic<int> g_kicks{0}, g_launches{0}, g_wing_on_tyre{0};
 std::atomic<float> g_kick_max{0}, g_launch_max{0};
 
 // Kick size (m/s of the whole car, upward at full size; sideways is x1.7): Small 1.0, Medium 1.8, Big 3.0, Huge 6.0.
-float kick_up() { return crash().kick_up; }     // 1.1.0: from the Crashes level (0 / 1.8 / 3.0)
+float kick_up() { return crash().kick_up; }     // 1.1.0: from the Crashes level (1.0 / 1.8 / 3.0; Realistic 0 until 1.2.7)
 // Size at speed: 40 % at 100 km/h or less, full from 160 km/h (1.0: 30 % up to full at 200, so a 120 km/h break kicked 1 m/s)
 float crash_scale(float kmh, float impact)
 {
@@ -1805,14 +2114,19 @@ float crash_scale(float kmh, float impact)
 
 // Wheel over wheel (1.0.0): the chasing car's front tyre rides up the rear tyre ahead and the car is thrown up at that
 // wheel. Up = 1.5 x the kick size (Big: 4.5 m/s), scaled like the kick, at the striker's front wheel, so its nose lifts.
+// 1.2.7: from the level's launch_up (Dramatic 2.7, Hollywood 4.5, Realistic none), no longer 1.5 x its kick.
+// 1.3.3: by how hard the tyres hit: nothing at 1 m/s closing (3.6 km/h), full from 4 m/s (14 km/h). Before, a light touch got
+// half (1.3.2 test: a 1.6 m/s touch at 130 km/h launched the car behind 1.5 m/s on top of the tyre rub).
 void launch(uint64_t car, const float at[3], float kmh, float impact)
 {
-    float up = kick_up() * 1.5f;
+    float up = crash().launch_up;
     uint64_t b = body_of(car);
     float inv_mass = 0;
     if (up <= 0 || !g_apply_impulse || !b || !kizi::read(b + 0x438, inv_mass) || inv_mass <= 1e-6f)
         return;
-    float s = crash_scale(kmh, impact);
+    float s = std::clamp((kmh - 60.0f) / 100.0f, 0.4f, 1.0f) * std::clamp((impact - 1.0f) / 3.0f, 0.0f, 1.0f);
+    if (s <= 0.0f)
+        return;
     alignas(16) float J[4] = {0, up * s / inv_mass, 0, 0};
     alignas(16) float P[4] = {at[0], at[1], at[2], 1};
     g_apply_impulse(reinterpret_cast<void *>(b), J, P);
@@ -1941,7 +2255,7 @@ void rear_hit(uint64_t victim, uint64_t striker, const float pt[3], float impact
     float roll = jump_rnd();
     float thr = susp_threshold(comp);
     if (roll >= p || thr <= 0) {
-        if (impact >= 1.5f)
+        if (impact >= 1.5f && level_name() != "realistic")   // 1.2.7: not on Realistic, where the hit itself is real
             break_kick_at(victim, striker, wpos, kmh, impact, 0.4f);   // a hard hit that did not break it still jolts the car
         return;
     }
@@ -1981,6 +2295,19 @@ void watch_breaks()
     static uint64_t seen[32];
     static uint8_t broke[32];
     static const char *const names[2] = {"rear left", "rear right"};
+    static bool was_replay = false;
+    if (in_replay()) {                             // 1.2.7: a replay's breaks are the recording, not new ones
+        if (!was_replay)
+            swofty::log("[ai-tweaks] replay: rear breaks are not watched until the race is live again");
+        was_replay = true;
+        return;
+    }
+    if (was_replay) {                              // live again: take every car's corners as they are now
+        was_replay = false;
+        for (auto &v : seen)
+            v = 0;
+        swofty::log("[ai-tweaks] replay over: rear breaks watched again");
+    }
     for (int i = 0; i < 32; i++) {
         uint64_t veh = 0, comp = 0;
         float c[2] = {}, thr = 0;
@@ -2041,6 +2368,116 @@ DetachFn g_detach_orig;
 uintptr_t g_wheel_vt;
 std::atomic<int> g_loose{0};
 
+// 1.2.6: a free wheel starts where it was mounted, so a car still moving or spinning could run it under its own floor and sit
+// on it (1.2.5 test: "the wheel decided on the bottom of the car", the car shaking and spinning on: it looked tethered, but the
+// log showed the wheel had come off free). The detach code puts the new wheel's body holder at part +0x40 (its body at +0x18,
+// as a car's), so the wheel gets 4 m/s outwards (away from the car's centre line) and 2.5 m/s up: it flies clear. Only when
+// that body is like the car body (same first field) and has a wheel's mass (1 - 100 kg).
+// 1.2.7: in a race the wheel's body is not in the physics world yet when the detach code returns (its first field, set in a car
+// body, is still 0: "vtable 0" in the 1.2.6 log; no wheel that came off in a race was thrown, only the replays', which reuse
+// the wheel). So the wheel waits in a list and spin_worker tries every millisecond, for up to 0.5 s: once its body's first
+// field is the car body's, the speed is added to its velocity (+0x220), as the slides write a car's (this is not the physics
+// thread, so not the game's apply-impulse). A write the physics step overwrote (checked ~15 ms later) is made once more.
+struct Throw {
+    uint8_t *part;
+    uint64_t car, wheel;                           // wheel: its body, once thrown
+    DWORD t, thrown;                               // queued, thrown (0 = still waiting)
+    float v0[3], dv[3];                            // the wheel's velocity before, the speed given
+    int tries;
+};
+std::mutex g_throw_mx;
+std::vector<Throw> g_throws;
+std::atomic<int> g_throw_wait{0}, g_thrown{0}, g_throw_redo{0}, g_throw_late{0};
+std::atomic<DWORD> g_throw_ms{0};
+bool throws_waiting() { return g_throw_wait.load() != 0; }
+
+// 1.3.3: the body comes from the detach code's own result (th.wheel, taken right when it returns). 1.2.7 - 1.3.2 looked it up
+// again at part +0x40 later, but the game clears that within a few milliseconds (1.3.2 log: every wheel "not in the physics
+// world", body 0), so no wheel was thrown at all. A body that is not within 4 m of its car is not that wheel: left alone.
+int throw_try(Throw &th)                           // 1 = thrown, 0 = not in the world yet, -1 = never
+{
+    uint64_t rb = 0, wb = th.wheel, cb = body_of(th.car), vw = 0, vc = 0;
+    float invm = 0, wp[3], cp[3], left[3], v[3];
+    if (!cb || !kizi::read(cb, vc) || !vc)
+        return -1;
+    if (!wb && (!kizi::read(uintptr_t(th.part) + 0x40, rb) || !rb || !kizi::read(rb + 0x18, wb) || !wb))
+        return 0;
+    th.wheel = wb;
+    if (!kizi::read(wb, vw) || vw != vc || !kizi::read(wb + 0x438, invm) || !(invm > 0.01f && invm < 1.0f) ||
+        !kizi::read(wb + 0x1c0, wp, 12) || !kizi::read(wb + 0x220, v, 12) || !kizi::read(cb + 0x1c0, cp, 12) ||
+        !kizi::read(cb + 0x190, left, 12))
+        return 0;
+    if (len({wp[0] - cp[0], wp[1] - cp[1], wp[2] - cp[2]}) > 4.0f)
+        return -1;
+    float lh = std::hypot(left[0], left[2]);
+    if (lh < 0.3f)
+        return -1;                                 // car on its side: no outwards
+    float lx = left[0] / lh, lz = left[2] / lh;
+    float side = (wp[0] - cp[0]) * lx + (wp[2] - cp[2]) * lz >= 0 ? 1.0f : -1.0f;
+    th.dv[0] = side * lx * 4.0f, th.dv[1] = 2.5f, th.dv[2] = side * lz * 4.0f;
+    float nv[3] = {v[0] + th.dv[0], v[1] + th.dv[1], v[2] + th.dv[2]};
+    if (!kizi::write(wb + 0x220, nv, 12))
+        return -1;
+    th.wheel = wb, th.v0[0] = v[0], th.v0[1] = v[1], th.v0[2] = v[2];
+    return 1;
+}
+
+void throw_tick()                                  // spin_worker (every 1 ms while a wheel waits), or worker without it
+{
+    if (!g_throw_wait.load())
+        return;
+    std::lock_guard<std::mutex> lock(g_throw_mx);
+    DWORD t = GetTickCount();
+    for (auto it = g_throws.begin(); it != g_throws.end();) {
+        Throw &th = *it;
+        if (!th.thrown) {
+            int r = throw_try(th);
+            if (r > 0) {
+                th.thrown = t | 1;
+                g_thrown++;
+                if (t - th.t > g_throw_ms)
+                    g_throw_ms = t - th.t;
+                ++it;
+                continue;
+            }
+            if (r == 0 && int(t - th.t) < 500) {
+                ++it;
+                continue;
+            }
+            if (r == 0 && !g_throw_late++) {
+                uint64_t wb = th.wheel, vw = 0, vc = 0, cb = body_of(th.car);
+                float invm = 0;
+                if (wb)
+                    kizi::read(wb, vw), kizi::read(wb + 0x438, invm);
+                if (cb)
+                    kizi::read(cb, vc);
+                swofty::log("[ai-tweaks] loose wheels: a free wheel was not in the physics world 0.5 s after it came off (body "
+                            "%llx, first field %llx vs the car body's %llx, inverse mass %g) - not thrown clear",
+                            (unsigned long long)wb, (unsigned long long)vw, (unsigned long long)vc, double(invm));
+            }
+            it = g_throws.erase(it);
+            continue;
+        }
+        if (int(t - th.thrown) < 5) {              // thrown = t | 1: may be 1 ahead of t
+            ++it;
+            continue;
+        }
+        float v[3], d = std::sqrt(th.dv[0] * th.dv[0] + th.dv[1] * th.dv[1] + th.dv[2] * th.dv[2]);
+        if (th.tries < 1 && kizi::read(th.wheel + 0x220, v, 12) &&
+            ((v[0] - th.v0[0]) * th.dv[0] + (v[1] - th.v0[1]) * th.dv[1] + (v[2] - th.v0[2]) * th.dv[2]) < 0.5f * d * d) {
+            float nv[3] = {v[0] + th.dv[0], v[1] + th.dv[1], v[2] + th.dv[2]};
+            if (kizi::write(th.wheel + 0x220, nv, 12)) {   // the physics step wrote over it: once more
+                th.tries++, th.thrown = t | 1, g_throw_redo++;
+                th.v0[0] = v[0], th.v0[1] = v[1], th.v0[2] = v[2];
+                ++it;
+                continue;
+            }
+        }
+        it = g_throws.erase(it);
+    }
+    g_throw_wait = int(g_throws.size());
+}
+
 uint64_t detach_hook(void *self, uint64_t notify)
 {
     auto part = static_cast<uint8_t *>(self);
@@ -2071,6 +2508,20 @@ uint64_t detach_hook(void *self, uint64_t notify)
     if (loose) {
         *node = keep;
         g_loose++;
+        Throw th{};                                // 1.2.6, 1.2.7: thrown clear once the game has put it in the world
+        th.part = part, th.car = car, th.t = GetTickCount();
+        uint64_t rb = 0, wb = 0;                   // 1.3.3: its body now, before the game clears part +0x40
+        if (kizi::read(uintptr_t(part) + 0x40, rb) && rb && kizi::read(rb + 0x18, wb))
+            th.wheel = wb;
+        int first = throw_try(th);                 // already in the world (as in 1.2.6, when it worked): at once
+        if (first > 0)
+            th.thrown = th.t | 1, g_thrown++;
+        if (first >= 0) {                          // thrown: checked again later; not yet: watched
+            std::lock_guard<std::mutex> lock(g_throw_mx);
+            if (g_throws.size() < 32)
+                g_throws.push_back(th);
+            g_throw_wait = int(g_throws.size());
+        }
     }
     return r;
 }
@@ -2215,11 +2666,11 @@ void preset_summary(int k)
         snprintf(extra, sizeof extra, " | %d touch(es) logged: average sideways peak %.0f km/h, biggest spin %.0f deg/s", lg,
                  double(ps.side_sum.load() / float(lg)), double(ps.spin_max.load()));
     swofty::log("[ai-tweaks] crashes summary %.*s: %d touch(es) (average closing %.1f m/s, hardest %.1f), %d break(s), %d snap(s), "
-                "%d launch(es), %d kick(s), %d flight(s) (highest %.2f m), %d slide(s) (farthest %.0f m), %d blow-over(s) (steepest "
-                "nose up %.0f deg)%s", int(name.size()), name.data(), n, double(ps.closing_sum.load() / float(n)),
+                "%d launch(es), %d kick(s), %d flight(s) (highest %.2f m), %d rollover(s), %d slide(s) (farthest %.0f m), %d "
+                "blow-over(s) (steepest nose up %.0f deg)%s", int(name.size()), name.data(), n, double(ps.closing_sum.load() / float(n)),
                 double(ps.closing_max.load()), ps.breaks.load(), ps.snaps.load(), ps.launches.load(), ps.kicks.load(),
-                ps.flights.load(), double(ps.fly_max.load()), ps.slides.load(), double(ps.slide_max.load()), ps.blowovers.load(),
-                double(ps.aoa_max.load()), extra);
+                ps.flights.load(), double(ps.fly_max.load()), ps.rollovers.load(), ps.slides.load(), double(ps.slide_max.load()),
+                ps.blowovers.load(), double(ps.aoa_max.load()), extra);
 }
 
 // P key (0.9.15; 1.1.0: the Crashes level, Realistic -> Dramatic -> Hollywood -> Realistic). Only
@@ -2359,8 +2810,10 @@ void worker()
                         double(g_aoa_max.exchange(0)), double(g_aoa_kmh.exchange(0)), g_snap_count.exchange(0));
         if (tick % 600 == 0 && g_flight_n)
             swofty::log("[ai-tweaks] flights, last 30 s: %d car(s) flew (highest %.2f m, longest %.2f s), put back on the curve "
-                        "%d time(s) (crashes %.*s)", g_flight_n.exchange(0), double(g_fly_high.exchange(0)),
-                        double(g_fly_long.exchange(0)), g_fly_held.exchange(0), int(level_name().size()), level_name().data());
+                        "%d time(s); %d kept rolling (most %.0f deg), %d rolled over (crashes %.*s)", g_flight_n.exchange(0),
+                        double(g_fly_high.exchange(0)), double(g_fly_long.exchange(0)), g_fly_held.exchange(0),
+                        g_rolls_kept.exchange(0), double(g_roll_max.exchange(0)), g_rollovers.exchange(0), int(level_name().size()),
+                        level_name().data());
         if (tick % 600 == 0 && g_ext_breaks)
             swofty::log("[ai-tweaks] rear breaks by the game / Terminal Damage, last 30 s: %d (snap and slide added)",
                         g_ext_breaks.exchange(0));
@@ -2376,13 +2829,28 @@ void worker()
             log_contacts();
         if (tick % 20 == 0)
             find_ai_hit();
+        if (tick % 600 == 0 && g_jolts) {
+            char how[128];
+            if (DWORD ms = g_react_ms.exchange(0))
+                snprintf(how, sizeof how, "kept up to %.1f s (your reaction %.*s), %d correction(s) of yours held back",
+                         double(ms) / 1000.0, int(your_reaction.get().size()), your_reaction.get().data(), g_react_held.exchange(0));
+            else
+                snprintf(how, sizeof how, "short twist (your reaction: off)");
+            swofty::log("[ai-tweaks] your car, last 30 s: %d hit(s) felt, biggest turn %.0f deg/s, %s (crashes %.*s)", g_jolts.exchange(0),
+                        double(g_jolt_max.exchange(0)) * 57.2958, how, int(level_name().size()), level_name().data());
+        }
         if (tick % 600 == 0 && g_spins) {
             swofty::log("[ai-tweaks] contact spin, last 30 s: %d AI car(s) given spin, largest %.0f deg/s",
                         g_spins.exchange(0), g_spin_max.exchange(0) * 57.3f);
         }
         tick_traces();
+        if (!g_ring)
+            throw_tick();                          // no spin_worker: every 50 ms
         if (tick % 600 == 0 && g_loose)
-            swofty::log("[ai-tweaks] loose wheels, last 30 s: %d wheel(s) came off without tethers", g_loose.exchange(0));
+            swofty::log("[ai-tweaks] loose wheels, last 30 s: %d wheel(s) came off without tethers, %d thrown clear of the car "
+                        "(waited up to %lu ms for the game to finish the wheel, %d throw(s) made again, %d never ready)",
+                        g_loose.exchange(0), g_thrown.exchange(0), (unsigned long)g_throw_ms.exchange(0), g_throw_redo.exchange(0),
+                        g_throw_late.exchange(0));
         if (tick % 600 == 0 && (g_rear_rolls || g_wing_on_tyre))
             swofty::log("[ai-tweaks] tyre hits, last 30 s: %d wheel-on-wheel hit(s) at speed (%d wing-on-tyre, no break), %d "
                         "suspension(s) broken, %d kick(s) (largest sideways %.1f m/s), %d launch(es) (largest %.1f m/s up)",
@@ -2435,6 +2903,14 @@ SWOFTY_ON_LOAD
                                         "ai-tweaks: front wing field"))
         kizi::read(hit + 3, g_wing_field);
     swofty::log("[ai-tweaks] contact log %s (%s)", g_ring ? "ready" : "NOT available", contact_log.get() ? "on" : "off");
+    // 1.2.7: the ReplaySystem* global, from a getter that reads its mode (+0x20 >= 2), or from code that checks it for 0 (live)
+    uintptr_t rh = kizi::scan_code("48 8B 05 ?? ?? ?? ?? 48 85 C0 74 19 C5 F8 57 C0 83 78 20 02 72", "ai-tweaks: replay system");
+    if (!rh)
+        rh = kizi::scan_code("48 8B 05 ?? ?? ?? ?? 83 78 20 00 0F 84", "ai-tweaks: replay system (2)");
+    if (int32_t d = 0; rh && kizi::read(rh + 3, d))
+        g_replay_global = rh + 7 + d;
+    swofty::log("[ai-tweaks] replays %s", g_replay_global ? "found (a break watched in a replay is not a new one)"
+                                                          : "NOT found (a break watched in a replay counts again)");
     install_loose_wheels();
     read_td_settings();
     g_add_puncture = reinterpret_cast<AddPunctureFn>(

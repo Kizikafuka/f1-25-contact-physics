@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "kizi.ai-tweaks",
   "name": "Contact Physics",
-  "version": "1.2.2",
+  "version": "1.3.3",
   "author": "Kizi",
   "description": "What happens to a car in contact. Two models: Rigid body (mass, inertia, bounce, friction, rubbing tyres) or Classic (the 0.5 spin and tyre lift). Walls, aero loss, damage. AI driving: AI Driver Behaviour.",
   "license": "MIT",
@@ -51,7 +51,7 @@
       "id": "crashes",
       "type": "choice",
       "label": "Crashes",
-      "description": "Touches are always real. This sets how hard a crash plays out: how high cars fly, how far a spinning or broken car slides, the kick and spin after a rear break. Dramatic = a bit more than real. P = next level.",
+      "description": "Touches are always real. This sets how hard a crash plays out: how high cars fly and roll, how far a spinning or broken car slides, the kick and spin after a rear break. Dramatic = a bit more than real. P = next level.",
       "values": [
         {
           "value": "realistic",
@@ -247,8 +247,46 @@
       "id": "your_car",
       "type": "toggle",
       "label": "Damage: your car too",
-      "description": "On = your car gets the same as AI cars: punctures, rear suspension breaks, jump damage, the kick, launches and flights. Off = only AI cars.",
+      "description": "On = your car gets what AI cars get: punctures, rear suspension breaks, jump damage, kicks, launches, flights, rollovers, and a reaction delay after a hit (setting below). Off = only AI cars.",
       "default": true,
+      "binds": "native"
+    },
+    {
+      "id": "your_reaction",
+      "type": "choice",
+      "label": "Damage: your reaction after a hit",
+      "description": "With your car too on: after an AI car hits you, you can't steer away the turn it gave your car for this long (steering into it works). 0.4 s = what AI cars get by default. Off (default) = a short twist.",
+      "values": [
+        {
+          "value": "off",
+          "label": "Off (short twist)"
+        },
+        {
+          "value": "0.1",
+          "label": "0.1 s"
+        },
+        {
+          "value": "0.2",
+          "label": "0.2 s"
+        },
+        {
+          "value": "0.3",
+          "label": "0.3 s"
+        },
+        {
+          "value": "0.4",
+          "label": "0.4 s"
+        },
+        {
+          "value": "0.6",
+          "label": "0.6 s"
+        },
+        {
+          "value": "scaled",
+          "label": "Scales with the hit"
+        }
+      ],
+      "default": "off",
       "binds": "native"
     },
     {
