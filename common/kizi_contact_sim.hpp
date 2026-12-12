@@ -22,7 +22,9 @@
 #include <string>
 #include <string_view>
 #include <map>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include "kizi_mem.hpp"
 
@@ -68,6 +70,9 @@ inline bool ai_impulse() { return ::ai_impulse.get(); }
 inline bool walls() { return true; }
 inline float damage_boost() { return 0.0f; }
 inline std::string_view safety_limits() { return "all"; }
+inline bool knight() { return false; }
+inline int car_id(uint64_t) { return -1; }
+inline bool replay() { return false; }
 inline float big_bounce() { return 1.0f; }
 inline float launch_boost() { return 1.0f; }
 inline float launch_cap() { return 3.0f; }
@@ -273,6 +278,110 @@ float separation_speed()
 #endif
 
 #if KIZI_SIM_HEAVY
+// --- 1.6.0 prototype: impact values by angle (Knight & Bernard 2003) and checks against them -----------------------------
+// M. Knight, J. Bernard, "Simulation of Vehicle Collisions in Real Time" (2003), after Macmillan (1983): a vehicle crash keeps
+// little of its normal speed (restitution e 0.0 - 0.3), and the right e depends on the angle of attack: a cosine-shaped
+// curve from 0.3 for a glancing hit (the car is redirected and keeps most of its energy) to 0.05 at 90 degrees (head-on:
+// almost all of it is gone). Friction likewise, 0.3 glancing -> 0 head-on, so a head-on hit gives no unreal yaw rate.
+// Adaptation (not in the paper): alpha is the angle between the velocity at the contact point (the relative velocity for two
+// cars) and the contact surface, not the car's heading vs the wall: a car sliding sideways into a wall is head-on for its
+// energy. Knight only covers one car and a wall; car on car uses the same values (adaptation), tyre on tyre keeps its own
+// rubber values (no paper covers rolling tyres). Knight's numbers are his "pragmatic" tuning; every hard hit is checked in
+// the log against his closed form (eq. 15-17).
+// The game's own solver is already a sequential-impulse solver (Catto, GDC 2006: accumulated, clamped impulses, warm
+// started); it stops the closing speed. What it lacks: the bounce (Catto: "easy to add back in", from the normal speed
+// BEFORE the solve), and a cap on what its penetration push leaks into the velocity (Catto's own TODO: "bias impulses
+// shouldn't affect the velocity state"), which can throw cars apart faster than they hit. Both are done here, per hit.
+struct KnightV {
+    float alpha_deg, e, mu;
+};
+inline KnightV knight_values(float vn, float vt)
+{
+    float a = std::atan2(std::max(vn, 0.0f), std::max(vt, 1e-4f));   // 0 = glancing, pi/2 = head-on
+    float w = 0.5f * (1.0f - std::cos(2.0f * a));                    // the cosine-shaped blend, 0 -> 1
+    return {a * 57.2958f, 0.3f - 0.25f * w, 0.3f * (1.0f - w)};
+}
+inline V3 flat(V3 v) { return {v.x, 0.0f, v.z}; }   // the yaw plane (world horizontal)
+inline float yaw_inv(const Car &c)               // 1 / Izz, about the car's own up axis
+{
+    V3 u = norm(c.up);
+    return dot(u, inv_inertia(c, u));
+}
+inline float yaw_rate(V3 ang, V3 up) { return dot(ang, norm(up)) * 57.2958f; }   // deg/s
+// Knight eq. 18's yaw-plane energy: 1/2 m V^2 + 1/2 Izz r^2 (J), r in rad/s
+inline float yaw_energy(float invm, float iyaw, V3 lin, float r)
+{
+    V3 f = flat(lin);
+    return 0.5f * dot(f, f) / invm + (iyaw > 1e-9f ? 0.5f * r * r / iyaw : 0.0f);
+}
+// Knight eq. 15-17 in 3D: the hit's impulse acts along d = n + mu t (t = the friction direction), sized so the normal speed
+// at the point goes from p1 (closing) to e p1 (parting): Jn = (1 + e) p1 / K, K = the normal point-speed change per unit
+// impulse along d (Knight's h - mu k; for two cars both bodies add up, adaptation). Gives the bodies' state after the hit.
+struct Body1 {
+    V3 lin, ang;
+};
+inline float k_dir(const Car &c, V3 r, V3 n, V3 d) { return dot(n, d * c.invm + cross(inv_inertia(c, cross(r, d)), r)); }
+// one car (n from the wall into the car, t against the car's slide along it, p1 = speed into the wall)
+inline Body1 knight_wall(const Car &C, V3 r, V3 n, V3 t, float p1, float e, float mu)
+{
+    V3 d = n + t * mu;
+    float K = k_dir(C, r, n, d);
+    if (!(K > 1e-6f))                              // friction too strong for this lever ("jamming"): normal only
+        d = n, K = k_dir(C, r, n, n);
+    V3 J = d * (K > 1e-6f ? (1.0f + e) * p1 / K : 0.0f);
+    return {C.lin + J * C.invm, C.ang + inv_inertia(C, cross(r, J))};
+}
+// two cars (n from A to B, vn = closing speed, t along A's slide over B: the friction drags B with it)
+inline void knight_cars(const Car &A, V3 rA, const Car &B, V3 rB, V3 n, V3 t, float vn, float e, float mu, Body1 &pa, Body1 &pb)
+{
+    V3 d = n + t * mu;
+    float K = k_dir(A, rA, n, d) + k_dir(B, rB, n, d);
+    if (!(K > 1e-6f))
+        d = n, K = k_dir(A, rA, n, n) + k_dir(B, rB, n, n);
+    V3 J = d * (K > 1e-6f ? (1.0f + e) * vn / K : 0.0f);   // on B; A gets -J
+    pb = {B.lin + J * B.invm, B.ang + inv_inertia(B, cross(rB, J))};
+    pa = {A.lin - J * A.invm, A.ang - inv_inertia(A, cross(rA, J))};
+}
+
+// A hard hit (2 m/s or more into the wall / closing) is checked 0.12 s later by the worker: the yaw-plane energy, speed and
+// yaw rate it really left, next to Knight's prediction. Queued on the physics thread (once per hit), read on the worker.
+struct Check {
+    DWORD t;
+    int kind;                                      // 0 wall, 1 car body on body, 2 car tyre on tyre
+    int n;                                         // bodies: 1 (wall) or 2
+    uint64_t body[2];
+    int id[2];
+    bool you[2];
+    float invm[2], iyaw[2];
+    V3 up[2];
+    float e0, ep;                                  // yaw-plane energy before / Knight's after (J)
+    float r0[2], rp[2], v0[2], vp[2];              // yaw rate (deg/s) and speed (km/h): before / Knight's after
+    float alpha, e_used, mu_used, e_k, mu_k, vn;
+    uint32_t tag;
+    bool knight;                                   // the model that was on
+};
+std::mutex g_check_mx;
+std::vector<Check> g_checks;
+std::atomic<uint32_t> g_wall_topups{0}, g_cc_cut{0}, g_rest_records{0};
+std::atomic<float> g_cc_cut_max{0}, g_rest_vmax{0};
+void queue_check(Check &c, const Car *cars[2], const Body1 *after[2])
+{
+    c.t = GetTickCount();
+    c.e0 = c.ep = 0;
+    for (int i = 0; i < c.n; i++) {
+        const Car &X = *cars[i];
+        c.body[i] = X.body, c.you[i] = X.human, c.id[i] = cfg::car_id(X.veh);
+        c.invm[i] = X.invm, c.iyaw[i] = yaw_inv(X), c.up[i] = X.up;
+        c.r0[i] = yaw_rate(X.ang, X.up), c.rp[i] = yaw_rate(after[i]->ang, X.up);
+        c.v0[i] = len(flat(X.lin)) * 3.6f, c.vp[i] = len(flat(after[i]->lin)) * 3.6f;
+        c.e0 += yaw_energy(X.invm, c.iyaw[i], X.lin, c.r0[i] / 57.2958f);
+        c.ep += yaw_energy(X.invm, c.iyaw[i], after[i]->lin, c.rp[i] / 57.2958f);
+    }
+    std::lock_guard<std::mutex> lock(g_check_mx);
+    if (g_checks.size() < 64)
+        g_checks.push_back(c);
+}
+
 // --- walls and energy damage (0.7.0, fixed 0.7.2) -----------------------------------------------------------------------
 std::atomic<uint32_t> g_walls{0}, g_wall_absorbed{0}, g_wing_hits{0}, g_wall_skipped{0};
 std::atomic<float> g_wall_vmax{0}, g_wall_sep{0}, g_wing_max{0};
@@ -316,22 +425,50 @@ void wall_contact(uint64_t contact, uint64_t veh, uint32_t other_tag)
         float vimp;
         V3 n;
         DWORD t;
+        float e, mu;                               // 1.6.0: this hit's Knight values (from its hardest record)
+        int topups;
+        bool checked;
+        DWORD seen, since;                         // 1.6.0: contact without a 0.1 s gap since `since` (resting against it)
     };
     static WallSlot slots[32];
     WallSlot &ws = slots[(C.body >> 5) & 31];
-    if (ws.body != C.body || GetTickCount() - ws.t > 400)
-        ws = {C.body, 0.0f, n, GetTickCount()};
+    DWORD now = GetTickCount();
+    bool kn = cfg::knight();
+    if (ws.body != C.body || now - ws.t > 400)
+        ws = {C.body, 0.0f, n, now, 0.3f, 0.3f, 0, false, ws.body == C.body ? ws.seen : now, ws.body == C.body ? ws.since : now};
+    if (now - ws.seen > 100)
+        ws.since = now;
+    ws.seen = now;
+    if (now - ws.since > 1000 && std::fabs(vn) < 0.5f) {   // 1.6.0 log: a car leaning on a wall should not buzz
+        g_rest_records++;
+        if (std::fabs(vn) > g_rest_vmax)
+            g_rest_vmax = std::fabs(vn);
+    }
     float x = exaggerate_factor();
     V3 J{};
     if (vn > 0.05f) {
-        if (vn > ws.vimp)
-            ws.vimp = vn, ws.n = n;
-        ws.t = GetTickCount();
-        if (vn > g_wall_vmax)
-            g_wall_vmax = vn, g_wall_tag = other_tag;
         V3 vt = v + n * vn;                        // the part of the speed along the wall
         float vtl = len(vt);
-        float mu = std::min(0.5f * friction_scale() * x, 1.5f) * std::max(0.5f, 1.0f - vtl / 80.0f);   // carbon on a barrier
+        KnightV kv = knight_values(vn, vtl);
+        if (vn > ws.vimp) {
+            ws.vimp = vn, ws.n = n;
+            if (kn)
+                ws.e = kv.e, ws.mu = kv.mu;
+        }
+        ws.t = now;
+        if (vn > g_wall_vmax)
+            g_wall_vmax = vn, g_wall_tag = other_tag;
+        float mu = kn ? ws.mu : std::min(0.5f * friction_scale() * x, 1.5f) * std::max(0.5f, 1.0f - vtl / 80.0f);   // carbon on a barrier
+        if (!ws.checked && vn >= 2.0f) {           // 1.6.0: the hit's first hard record = the state before it
+            ws.checked = true;
+            Check c{};
+            c.kind = 0, c.n = 1, c.tag = other_tag, c.knight = kn, c.vn = vn, c.alpha = kv.alpha_deg;
+            c.e_used = kn ? kv.e : std::min(restitution_value() * 0.5f * x, 0.6f), c.mu_used = mu, c.e_k = kv.e, c.mu_k = kv.mu;
+            Body1 after = knight_wall(C, r, n, vtl > 1e-3f ? vt * (-1.0f / vtl) : V3{}, vn, kv.e, kv.mu);
+            const Car *cars[2] = {&C, nullptr};
+            const Body1 *aft[2] = {&after, nullptr};
+            queue_check(c, cars, aft);
+        }
         if (vtl > 1e-3f && mu > 0) {
             V3 t = vt * (1.0f / vtl);
             float kt = k_along(C, r, t);
@@ -339,15 +476,28 @@ void wall_contact(uint64_t contact, uint64_t veh, uint32_t other_tag)
                 J = t * -std::min({vtl / kt, mu * vn / k, 2.0f / kt});
         }
     } else if (ws.vimp > 0) {
-        float sep = -vn, allowed = std::min(restitution_value() * 0.5f * x, 0.6f) * ws.vimp;
-        if (sep > allowed + 0.05f && dot(n, ws.n) > 0.82f) {
+        // 1.6.0 (Knight): the car leaves at e x its impact speed, e by the hit's angle (0.3 glancing -> 0.05 head-on). Above
+        // that (+0.3 m/s slop) the extra is the solver's penetration push leaking into the velocity: taken away. Below it
+        // (the game's solver keeps almost no bounce) the rest is added, half per record, at most 4 m/s, from 1 m/s impacts.
+        float sep = -vn, allowed = (kn ? ws.e : std::min(restitution_value() * 0.5f * x, 0.6f)) * ws.vimp;
+        bool same = dot(n, ws.n) > 0.82f;
+        if (sep > allowed + (kn ? 0.3f : 0.05f) && same) {
             float dv = std::min({sep - allowed, 8.0f, 0.5f * ws.vimp});
             J = n * (-dv / k);                     // towards the wall: takes the extra rebound away, never pushes into it
             g_wall_absorbed++;
             if (sep > g_wall_sep)
                 g_wall_sep = sep;
+            ws.vimp = 0;
+        } else if (kn && same && ws.vimp >= 1.0f && ws.topups < 4 && sep < std::min(allowed, 4.0f) - 0.05f) {
+            float want = std::min(allowed, 4.0f) - sep, dv = want > 0.3f ? 0.5f * want : want;
+            J = n * (dv / k);                      // away from the wall, along the impact's own normal
+            ws.topups++;
+            g_wall_topups++;
+            if (dv == want)
+                ws.vimp = 0;
+        } else {
+            ws.vimp = 0;
         }
-        ws.vimp = 0;
     }
     if (finite(J) && len(J) > 0) {
         alignas(16) float j[4] = {J.x, J.y, J.z, 0};
@@ -558,7 +708,12 @@ void on_contact(uint64_t contact)
         // felt springy and stiff. The "Crashes" level adds bounce to big hits only (from 4 m/s closing, full from 12 m/s).
         float vpos = std::max(vn, 0.0f), hard = std::clamp((vpos - 2.0f) / 8.0f, 0.0f, 1.0f);
         float x = 1.0f + (cfg::big_bounce() - 1.0f) * std::clamp((vpos - 4.0f) / 8.0f, 0.0f, 1.0f);
-        float e = std::min((tyre ? 0.35f - 0.20f * hard : 0.15f - 0.10f * hard) * x, bounce_cap(cfg::big_bounce())),
+        // 1.6.0 (Knight, see knight_values): body on body by the hit's angle (0.3 glancing -> 0.05 head-on) instead of by its
+        // speed; the Crashes level still adds bounce to big hits (x). Tyre on tyre keeps the rubber values.
+        V3 vtb_k = vrel_body - n * dot(vrel_body, n);
+        KnightV kv = knight_values(dot(vrel_body, n), len(vtb_k));
+        bool kn = cfg::knight() && !tyre;
+        float e = std::min((kn ? kv.e : tyre ? 0.35f - 0.20f * hard : 0.15f - 0.10f * hard) * x, bounce_cap(cfg::big_bounce())),
               vmin = separation_speed();
         // 0.9.5: the 0.9 limits are a setting ("safety limits": all / launch cap only / off; off = the 0.8 contact)
         bool limits_all = cfg::safety_limits() == "all", limit_launch = limits_all || cfg::safety_limits() == "launch";
@@ -594,12 +749,31 @@ void on_contact(uint64_t contact)
             float v;
             DWORD t;
             float up;                              // vertical speed given in this hit so far (lighter car, m/s)
+            float vpre, tgt, mu;                   // 1.6.0: hardest closing speed, parting speed wanted (e x it), its friction
+            bool cut, checked;
         };
         static BounceSlot bounces[64];
         BounceSlot &bs = bounces[((A.body >> 5) ^ (B.body >> 7)) & 63];
         if (bs.a != A.body || bs.b != B.body || GetTickCount() - bs.t > 250)
-            bs = {A.body, B.body, 0.0f, GetTickCount(), 0.0f};
+            bs = {A.body, B.body, 0.0f, GetTickCount(), 0.0f, 0.0f, 0.0f, kv.mu, false, false};
+        if (vn > 0.02f && vn > bs.vpre) {
+            bs.vpre = vn, bs.mu = kv.mu;
+            bs.tgt = std::max(bs.tgt, (vn < 0.5f && limits_all) ? 0.0f : e * vn);
+        }
+        if (!bs.checked && vn >= 2.0f && k > 1e-6f) {   // 1.6.0 log: the hit's first hard record = the state before it
+            bs.checked = true;
+            Check c{};
+            c.kind = tyre ? 2 : 1, c.n = 2, c.knight = kn, c.vn = vn, c.alpha = kv.alpha_deg;
+            c.e_used = e, c.mu_used = kn ? kv.mu : (tyre ? 0.8f + 0.7f * tread : 0.35f) * friction_scale(), c.e_k = kv.e, c.mu_k = kv.mu;
+            float vtl_k = len(vtb_k);
+            Body1 pa, pb;
+            knight_cars(A, rA, B, rB, n, vtl_k > 1e-3f ? vtb_k * (1.0f / vtl_k) : V3{}, dot(vrel_body, n), kv.e, kv.mu, pa, pb);
+            const Car *cars[2] = {&A, &B};
+            const Body1 *aft[2] = {&pa, &pb};
+            queue_check(c, cars, aft);
+        }
         float dv = 0, jn = 0, load = 0;            // our speed change along n, our normal impulse, the load friction may use
+        float jcut = 0;                            // 1.6.0: impulse that takes back parting speed beyond the bounce
         if (!step_full && k > 1e-6f && std::isfinite(vn)) {
             if (keep_engine) {
                 if (vn > 0.02f) {
@@ -609,6 +783,15 @@ void on_contact(uint64_t contact)
                     }
                     load = vn / k;                 // about the impulse the solver applies in this step
                     bs.v = std::max(bs.v, std::min(e * vn, 40.0f)), bs.t = GetTickCount();
+                } else if (kn && bs.vpre >= 0.5f && !bs.cut && -vn > bs.tgt + 0.3f && GetTickCount() - bs.t < 150) {
+                    // 1.6.0: the pair parts faster than e x its impact speed (+0.3 m/s slop): the solver's penetration push
+                    // leaked into the velocity (Catto). Taken back once per hit, at most 4 m/s or half the impact speed.
+                    float cut = std::min({-vn - bs.tgt, 4.0f, 0.5f * bs.vpre});
+                    jcut = cut / k;
+                    bs.cut = true, bs.v = 0;
+                    g_cc_cut++;
+                    if (cut > g_cc_cut_max)
+                        g_cc_cut_max = cut;
                 } else if (bs.v > 0) {
                     // vn <= 0: the cars already separate at -vn; top up to the bounce. 0.9.0: spread over several records (half
                     // of what is missing each time, about 3 - 4 physics steps) instead of all at once, like the penalty method's
@@ -641,6 +824,8 @@ void on_contact(uint64_t contact)
             // (1.0 multiplied by the preset's strength up to x10: rubbing cars grabbed each other, another source of "stiff").
             float vtl = len(vt), jt = 0, mu = (tyre ? 0.8f + 0.7f * tread : 0.35f) * friction_scale();
             mu *= std::max(0.5f, 1.0f - vtl / 80.0f);   // rubber grips less the faster it slides (0.6.7): half at 40 m/s
+            if (kn)
+                mu = bs.mu;                        // 1.6.0: Knight, by the hit's angle (0.3 glancing -> 0 head-on)
             V3 t{};
             if (vtl > 1e-3f && mu > 0 && load > 0) {
                 t = vt * (1.0f / vtl);
@@ -707,6 +892,15 @@ void on_contact(uint64_t contact)
                     g_max_dv = s.delta_v;
             }
         }
+        if (jcut > 0 && std::isfinite(jcut)) {     // 1.6.0: pulls the pair back together along n (B towards A)
+            V3 J = n * -jcut;
+            alignas(16) float ja[4] = {-J.x, -J.y, -J.z, 0}, jb[4] = {J.x, J.y, J.z, 0};
+            alignas(16) float pt[4] = {P.x, P.y, P.z, 1};
+            if (!flag_rule || (A.vflag & 8))
+                g_apply(reinterpret_cast<void *>(A.body), ja, pt);
+            if (!flag_rule || (B.vflag & 8))
+                g_apply(reinterpret_cast<void *>(B.body), jb, pt);
+        }
         if (!keep_engine && std::isfinite(vn) && k > 1e-6f) {
             uint8_t f = 0;                         // ours only: the engine must not push or pull this contact
             if (mread(contact + 0x32, f)) {
@@ -746,9 +940,121 @@ struct Touch {
     float ny_max = 0, vn_max = 0, tread_sum = 0;
 };
 
+#if KIZI_SIM_HEAVY
+// 1.6.0: the hard hits queued by the physics thread, 0.12 s on (one line per hit, at most 12 + 12 per 30 s; every hit counts
+// in the 30 s summary). Energy = Knight's yaw-plane energy of the car(s); "kept" = after / before. Knight's prediction is his
+// eq. 15-17 with his angle values, whichever model was on, so the two models can be compared on the same kind of hit.
+struct BandStat {
+    int n = 0;
+    float kept = 0, pkept = 0, yaw = 0;
+};
+BandStat g_band[2][3];                             // [wall, car][glancing < 30 deg, angled, head-on > 60 deg] (worker only)
+int g_gained = 0;
+std::string id_text(int id, bool you)
+{
+    char b[32];
+    if (id >= 0)
+        snprintf(b, sizeof b, "car %d (%s)", id, you ? "YOU" : "AI");
+    else
+        snprintf(b, sizeof b, "%s", you ? "YOU" : "AI");
+    return b;
+}
+std::string tag_text(uint32_t t);
+void checks_tick(DWORD now, int &wall_left, int &car_left)
+{
+    std::vector<Check> due;
+    {
+        std::lock_guard<std::mutex> lock(g_check_mx);
+        for (auto it = g_checks.begin(); it != g_checks.end();)
+            if (now - it->t >= 120)
+                due.push_back(*it), it = g_checks.erase(it);
+            else
+                ++it;
+    }
+    for (const Check &c : due) {
+        if (cfg::replay())
+            continue;                              // a replay moved the cars, not the hit
+        float e1 = 0, r1[2] = {}, v1[2] = {};
+        bool ok = true;
+        for (int i = 0; i < c.n && ok; i++) {
+            float l[3], a[3];
+            if (!kizi::read(c.body[i] + 0x220, l, 12) || !kizi::read(c.body[i] + 0x210, a, 12)) {
+                ok = false;
+                break;
+            }
+            V3 lin{l[0], l[1], l[2]}, ang{a[0], a[1], a[2]};
+            if (!finite(lin) || !finite(ang))
+                ok = false;
+            r1[i] = yaw_rate(ang, c.up[i]), v1[i] = len(flat(lin)) * 3.6f;
+            e1 += yaw_energy(c.invm[i], c.iyaw[i], lin, r1[i] / 57.2958f);
+        }
+        if (!ok || !(c.e0 > 1.0f))
+            continue;
+        float kept = e1 / c.e0, pkept = c.ep / c.e0;
+        int band = c.alpha < 30.0f ? 0 : c.alpha < 60.0f ? 1 : 2, w = c.kind == 0 ? 0 : 1;
+        BandStat &bs = g_band[w][band];
+        bs.n++, bs.kept += kept, bs.pkept += pkept;
+        for (int i = 0; i < c.n; i++)
+            bs.yaw = std::max(bs.yaw, std::fabs(r1[i] - c.r0[i]));
+        if (kept > 1.02f)
+            g_gained++;
+        const char *bname = band == 0 ? "glancing" : band == 1 ? "angled" : "head-on";
+        if (c.kind == 0 && wall_left > 0) {
+            wall_left--;
+            swofty::log(SIM_TAG " knight check, wall hit: %s at %.0f km/h, %.1f m/s into the wall (object %s) at %.0f deg (%s) | "
+                        "used e %.2f mu %.2f (%s) | after 0.12 s: %.0f km/h, yaw %+.0f -> %+.0f deg/s, energy kept %.0f %% | Knight "
+                        "eq.17 (e %.2f mu %.2f): %.0f km/h, yaw %+.0f deg/s, energy kept %.0f %%",
+                        id_text(c.id[0], c.you[0]).c_str(), c.v0[0], c.vn, tag_text(c.tag).c_str(), c.alpha, bname, c.e_used,
+                        c.mu_used, c.knight ? "angle model" : "1.5 model", v1[0], c.r0[0], r1[0], 100.0f * kept, c.e_k, c.mu_k,
+                        c.vp[0], c.rp[0], 100.0f * pkept);
+        } else if (c.kind != 0 && car_left > 0) {
+            car_left--;
+            swofty::log(SIM_TAG " knight check, car hit (%s): %s %.0f km/h and %s %.0f km/h, %.1f m/s closing at %.0f deg (%s) | "
+                        "used e %.2f mu %.2f (%s) | after 0.12 s: %.0f / %.0f km/h, yaw %+.0f -> %+.0f / %+.0f -> %+.0f deg/s, energy "
+                        "kept %.0f %% | Knight (e %.2f mu %.2f): %.0f / %.0f km/h, yaw %+.0f / %+.0f deg/s, energy kept %.0f %%",
+                        c.kind == 2 ? "tyre on tyre" : "body", id_text(c.id[0], c.you[0]).c_str(), c.v0[0],
+                        id_text(c.id[1], c.you[1]).c_str(), c.v0[1], c.vn, c.alpha, bname, c.e_used, c.mu_used,
+                        c.kind == 2 ? "tyre values" : c.knight ? "angle model" : "1.5 model", v1[0], v1[1], c.r0[0], r1[0], c.r0[1],
+                        r1[1], 100.0f * kept, c.e_k, c.mu_k, c.vp[0], c.vp[1], c.rp[0], c.rp[1], 100.0f * pkept);
+        }
+    }
+}
+void checks_summary()
+{
+    auto part = [](const BandStat &b) {
+        char t[96];
+        if (b.n)
+            snprintf(t, sizeof t, "%d (energy kept %.0f %%, Knight %.0f %%, yaw change up to %.0f deg/s)", b.n, 100.0f * b.kept / b.n,
+                     100.0f * b.pkept / b.n, b.yaw);
+        else
+            snprintf(t, sizeof t, "0");
+        return std::string(t);
+    };
+    bool any = g_gained || g_wall_topups.load() || g_cc_cut.load() || g_rest_records.load();
+    for (auto &w : g_band)
+        for (auto &b : w)
+            any = any || b.n;
+    if (any)
+        swofty::log(SIM_TAG " knight check, last 30 s (%s model): walls glancing %s, angled %s, head-on %s | car hits glancing %s, "
+                    "angled %s, head-on %s | %d hit(s) GAINED energy (over 102 %% after 0.12 s) | %u wall bounce top-up(s), %u car "
+                    "parting speed(s) cut (largest %.1f m/s) | resting on a wall: %u record(s), largest normal speed %.2f m/s",
+                    cfg::knight() ? "angle" : "1.5", part(g_band[0][0]).c_str(), part(g_band[0][1]).c_str(),
+                    part(g_band[0][2]).c_str(), part(g_band[1][0]).c_str(), part(g_band[1][1]).c_str(), part(g_band[1][2]).c_str(),
+                    g_gained, g_wall_topups.exchange(0), g_cc_cut.exchange(0), double(g_cc_cut_max.exchange(0)),
+                    g_rest_records.exchange(0), double(g_rest_vmax.exchange(0)));
+    for (auto &w : g_band)
+        for (auto &b : w)
+            b = BandStat{};
+    g_gained = 0;
+}
+#endif
+
 void worker()
 {
     uint32_t read_at = g_ring_next;
+#if KIZI_SIM_HEAVY
+    int check_wall_left = 12, check_car_left = 12;
+#endif
     int body_left = 10, touch_left = 25;           // lines per 30 s
     std::map<std::pair<uint64_t, uint64_t>, Touch> touches;
     for (int tick = 0;; tick++) {
@@ -825,8 +1131,15 @@ void worker()
             read_at = g_ring_next;
             touches.clear();
         }
+#if KIZI_SIM_HEAVY
+        checks_tick(now, check_wall_left, check_car_left);
+#endif
         if (tick % 600 == 599) {
             body_left = 10, touch_left = 25;
+#if KIZI_SIM_HEAVY
+            check_wall_left = 12, check_car_left = 12;
+            checks_summary();
+#endif
             if (g_seen)
                 swofty::log(SIM_TAG " rejected: no object %u, no vehicle %u, same %u, car A %u, car B %u, apply-to %u, geometry %u, "
                             "not flagged %u | last car values: inverse mass %g, body flags 0x%x, vehicle flag 0x%x",
@@ -879,14 +1192,23 @@ bool install()
         return false;
     g_last_slot = hit + 7 + d1;
     uintptr_t epi = hit + 13 + rel;                // the handler's common exit (its first early-out jumps there too)
-    const uint8_t want[6] = {0xC5, 0xF8, 0x28, 0x74, 0x24, 0x40};   // vmovaps xmm6,[rsp+40h]
-    uint8_t orig[6] = {};
-    if (!kizi::read(epi, orig, 6) || memcmp(orig, want, 6) != 0) {
+    // vmovaps xmm6,[rsp+40h] / xmm7,[rsp+50h] / xmm8,[rsp+60h]: 18 bytes, rsp-relative, so they can run anywhere (1.3.4: the
+    // site takes a 14-byte absolute jump, and the stub can be anywhere in memory; until then 6 bytes and a stub within 2 GB)
+    const uint8_t want[18] = {0xC5, 0xF8, 0x28, 0x74, 0x24, 0x40, 0xC5, 0xF8, 0x28, 0x7C, 0x24, 0x50,
+                              0xC5, 0x78, 0x28, 0x44, 0x24, 0x60};
+    uint8_t orig[18] = {};
+#if KIZI_SIM_LAUNCHER_SITE
+    (void)want, (void)orig, (void)epi;                        // the launcher's site hook already sits at epi (site_Car_ContactModify_Exit)
+#else
+    if (!kizi::read(epi, orig, 18) || memcmp(orig, want, 18) != 0) {
         swofty::log(SIM_TAG " the handler's exit does not look as expected - not installed");
         return false;
     }
+#endif
 #if KIZI_SIM_HEAVY
-    g_apply = reinterpret_cast<ApplyImpulseFn>(
+    g_apply = reinterpret_cast<ApplyImpulseFn>(swofty::api->resolve("Ne_PhysBody_ApplyImpulse"));   // the launcher's binding
+    if (!g_apply)
+        g_apply = reinterpret_cast<ApplyImpulseFn>(
         kizi::scan_code("56 48 83 EC 70 C5 78 29 54 24 60 C5 78 29 4C 24 50 C5 78 29 44 24 40 C5 F8 29 7C 24 30 C5 F8 29 74 "
                         "24 20 48 89 CE 8B 81 6C 04 00 00",
                         "contact-sim: apply impulse"));
@@ -895,7 +1217,10 @@ bool install()
         return false;
     }
 #endif
-    uint8_t *m = kizi::alloc_near(epi, 4096);
+#if KIZI_SIM_LAUNCHER_SITE
+    return true;                                   // found the last-contact slot; the launcher runs on_contact at the exit
+#else
+    auto *m = static_cast<uint8_t *>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
     if (!m)
         return false;
     uint8_t *p = m;
@@ -926,15 +1251,27 @@ bool install()
         for (uint8_t b : i)
             *p++ = b;
     *p++ = 0x48, *p++ = 0x89, *p++ = 0xEC, *p++ = 0x5D;   // mov rsp,rbp; pop rbp
-    memcpy(p, orig, 6), p += 6;                    // the instruction we replaced
-    *p++ = 0xFF, *p++ = 0x25, put32(0);            // jmp [rip+0] -> epi+6
-    put64(epi + 6);
+    memcpy(p, orig, 18), p += 18;                  // the three instructions we replaced
+    *p++ = 0xFF, *p++ = 0x25, put32(0);            // jmp [rip+0] -> epi+18
+    put64(epi + 18);
     FlushInstructionCache(GetCurrentProcess(), m, 4096);
-    uint8_t jump[6] = {0xE9, 0, 0, 0, 0, 0x90};
-    int32_t r = int32_t(reinterpret_cast<intptr_t>(m) - intptr_t(epi + 5));
-    memcpy(jump + 1, &r, 4);
-    return kizi::patch_code(epi, jump, 6);
+    uint8_t jump[18] = {0xFF, 0x25, 0, 0, 0, 0};   // jmp [rip+0] -> stub; 4 nops
+    uint64_t to = reinterpret_cast<uint64_t>(m);
+    memcpy(jump + 6, &to, 8);
+    memset(jump + 14, 0x90, 4);
+    return kizi::patch_code(epi, jump, 18);
+#endif
 }
+
+#if KIZI_SIM_LAUNCHER_SITE
+// The handler's common exit through the launcher (Swofty binding from PR #1637). rsi is the contact record on every path but the
+// first early out (same contact as the last call), where on_contact sees the caller's rsi, which never equals the last-contact
+// slot, and returns.
+SWOFTY_SITE_ID("site_Car_ContactModify_Exit", exit_site)
+{
+    on_contact(c.rsi);
+}
+#endif
 
 }  // namespace sim
 

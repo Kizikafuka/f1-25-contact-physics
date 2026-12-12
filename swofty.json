@@ -2,13 +2,13 @@
   "schema_version": 1,
   "id": "kizi.ai-tweaks",
   "name": "Contact Physics",
-  "version": "1.3.3",
+  "version": "1.6.0",
   "author": "Kizi",
   "description": "What happens to a car in contact. Two models: Rigid body (mass, inertia, bounce, friction, rubbing tyres) or Classic (the 0.5 spin and tyre lift). Walls, aero loss, damage. AI driving: AI Driver Behaviour.",
   "license": "MIT",
   "repository": "https://github.com/Kizikafuka/f1-25-contact-physics",
   "icon": "icon.png",
-  "category": "ai",
+  "category": "cars",
   "kind": [
     "native"
   ],
@@ -17,7 +17,7 @@
   ],
   "compat": {
     "game": "f1_25",
-    "launcher": ">=1.8.36",
+    "launcher": ">=1.10.64",
     "platforms": [
       "steam"
     ]
@@ -45,6 +45,24 @@
         }
       ],
       "default": "realistic",
+      "binds": "native"
+    },
+    {
+      "id": "impact_model",
+      "type": "choice",
+      "label": "Physics: impact bounce and grip (Rigid body)",
+      "description": "Angle = by the hit's angle (Knight 2003): a glancing hit keeps most of its speed and is turned away, a head-on one stops dead with no spin. Speed = the 1.5 values. Tyre on tyre is the same. 1.6 test.",
+      "values": [
+        {
+          "value": "angle",
+          "label": "Angle (1.6 test)"
+        },
+        {
+          "value": "speed",
+          "label": "Speed (1.5)"
+        }
+      ],
+      "default": "angle",
       "binds": "native"
     },
     {
@@ -99,7 +117,7 @@
       "id": "rear_break",
       "type": "choice",
       "label": "Damage: rear suspension from wheel hits",
-      "description": "When a car's front tyre hits a rear tyre at speed, that rear corner can break; the car then snaps round (see Crashes). A wing into a tyre breaks nothing. From 60 km/h and 0.3 m/s closing.",
+      "description": "When a car's front tyre hits a rear tyre hard, that rear corner can break; the car then snaps round (see Crashes). A wing into a tyre breaks nothing. From 60 km/h; none under 7 km/h closing, full chance from 29 km/h.",
       "values": [
         {
           "value": "off",
@@ -125,7 +143,7 @@
       "id": "front_tough",
       "type": "choice",
       "label": "Damage: front suspension toughness",
-      "description": "The game breaks front corners about as easily as rear ones. Tougher = half the game's front suspension damage, Much tougher = a quarter. Rear stays the game's. Every car, yours too.",
+      "description": "The game breaks front corners about as easily as rear ones. Tougher = half the front suspension damage from walls and car hits, Much tougher = a quarter. Rear unchanged. Every car, yours too.",
       "values": [
         {
           "value": "game",
@@ -169,7 +187,7 @@
       "id": "puncture",
       "type": "choice",
       "label": "Damage: tyre punctures",
-      "description": "A hit at a tyre can puncture it: more likely the faster the cars and the harder the hit (from 40 km/h and 0.3 m/s closing, full at 150 km/h and 2 m/s). Uses the game's own puncture.",
+      "description": "A wing or bodywork edge hitting a tyre can cut it; tyres rubbing rarely do (a third). From 40 km/h, full at 150; full from 14 km/h closing. Rare = 8 % for a hard cut, Sometimes 20, Often 40.",
       "values": [
         {
           "value": "off",
@@ -214,6 +232,58 @@
       "binds": "native"
     },
     {
+      "id": "car_hit_damage",
+      "type": "choice",
+      "label": "Damage: suspension from car hits",
+      "description": "The game only bends a suspension when you hit a wall. This adds damage for hits with another car at a wheel, by how hard the cars hit. Realistic: a 43 km/h side impact breaks it. Heavy = twice as much.",
+      "values": [
+        {
+          "value": "off",
+          "label": "Off (game)"
+        },
+        {
+          "value": "light",
+          "label": "Light"
+        },
+        {
+          "value": "realistic",
+          "label": "Realistic"
+        },
+        {
+          "value": "heavy",
+          "label": "Heavy"
+        }
+      ],
+      "default": "realistic",
+      "binds": "native"
+    },
+    {
+      "id": "floor_damage",
+      "type": "choice",
+      "label": "Damage: floor and sidepods from car hits",
+      "description": "A hard hit in the side of a car between its wheels damages the floor and sidepod there; the game takes downforce off for it (up to 5 % per floor side). Realistic: a 54 km/h side impact = one side fully damaged.",
+      "values": [
+        {
+          "value": "off",
+          "label": "Off (game)"
+        },
+        {
+          "value": "light",
+          "label": "Light"
+        },
+        {
+          "value": "realistic",
+          "label": "Realistic"
+        },
+        {
+          "value": "heavy",
+          "label": "Heavy"
+        }
+      ],
+      "default": "realistic",
+      "binds": "native"
+    },
+    {
       "id": "damage_boost",
       "type": "choice",
       "label": "Damage: energy-based wing damage",
@@ -247,7 +317,7 @@
       "id": "your_car",
       "type": "toggle",
       "label": "Damage: your car too",
-      "description": "On = your car gets what AI cars get: punctures, rear suspension breaks, jump damage, kicks, launches, flights, rollovers, and a reaction delay after a hit (setting below). Off = only AI cars.",
+      "description": "On = your car gets what AI cars get: punctures, suspension breaks, floor damage, jump damage, kicks, launches, flights, rollovers, and a reaction delay after a hit (below). Off = only AI cars.",
       "default": true,
       "binds": "native"
     },

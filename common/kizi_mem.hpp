@@ -136,14 +136,71 @@ inline uint8_t *alloc_region_near(uintptr_t target_addr, size_t size)
     return nullptr;
 }
 
+// Fallback for alloc_near when no free region lies within +-2 GB at all (F1 25 1.0.145: the game reserves the whole
+// window around its image, so every stub allocation failed and the addons installed nothing). Hands out unused int3
+// padding between functions in the image's executable, non-writable sections, which is always in reach; the pages are
+// made RWX so the stub can be written in place like a normal allocation. Only for small stubs (a few hundred bytes).
+inline uint8_t *cave_near(uintptr_t target_addr, size_t size)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<std::pair<uintptr_t, uintptr_t>> taken;
+    auto in_reach = [&](uintptr_t p) {
+        uintptr_t d1 = p < target_addr ? target_addr - p : p - target_addr;
+        uintptr_t d2 = p + size < target_addr ? target_addr - (p + size) : p + size - target_addr;
+        return d1 < 0x7FF00000 && d2 < 0x7FF00000;
+    };
+    AcquireSRWLockExclusive(&lock);
+    uint8_t *r = nullptr;
+    auto base = image_base();
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && !r; i++, sec++) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) || (sec->Characteristics & IMAGE_SCN_MEM_WRITE))
+            continue;
+        auto p = reinterpret_cast<const uint8_t *>(base + sec->VirtualAddress), end = p + sec->Misc.VirtualSize;
+        while (p < end && !r) {
+            p = static_cast<const uint8_t *>(memchr(p, 0xCC, end - p));
+            if (!p)
+                break;
+            auto q = p;
+            while (q < end && *q == 0xCC)
+                q++;
+            // one int3 of margin on each side, 8-byte aligned start; several stubs may share one long run (after a
+            // taken stub the next one starts behind it, with its own margin)
+            uintptr_t s = (reinterpret_cast<uintptr_t>(p) + 1 + 7) & ~uintptr_t(7);
+            for (bool moved = true; moved && !r;) {
+                moved = false;
+                uintptr_t e = s + size;
+                if (e + 1 > reinterpret_cast<uintptr_t>(q) || !in_reach(s))
+                    break;
+                for (auto &t : taken)
+                    if (!(e + 1 <= t.first || s >= t.second + 1)) {
+                        s = (t.second + 1 + 7) & ~uintptr_t(7), moved = true;
+                        break;
+                    }
+                DWORD old;
+                if (!moved && VirtualProtect(reinterpret_cast<void *>(s), size, PAGE_EXECUTE_READWRITE, &old)) {
+                    taken.push_back({s, e});
+                    r = reinterpret_cast<uint8_t *>(s);
+                }
+            }
+            p = q;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return r;
+}
+
 // Executable memory within +-2 GB of `target_addr`. Small requests share one 64 KB block per DLL (one search for all of
-// a DLL's stubs); larger ones get a region of their own.
+// a DLL's stubs); larger ones get a region of their own. When no region in reach is free, small requests fall back to
+// int3 padding inside the image (cave_near).
 inline uint8_t *alloc_near(uintptr_t target_addr, size_t size)
 {
     const size_t pool_size = 0x10000;
     static SRWLOCK lock = SRWLOCK_INIT;
     static uint8_t *pool;
     static size_t used;
+    const size_t asked = size;
     size = (size + 63) & ~size_t(63);
     if (size > pool_size / 2)
         return alloc_region_near(target_addr, size);
@@ -162,7 +219,7 @@ inline uint8_t *alloc_near(uintptr_t target_addr, size_t size)
     if (pool && used + size <= pool_size && ok(reinterpret_cast<uintptr_t>(pool + used)))
         r = pool + used, used += size;
     ReleaseSRWLockExclusive(&lock);
-    return r;
+    return r ? r : asked <= 256 ? cave_near(target_addr, asked) : nullptr;
 }
 
 // Point the `call rel32` at `site` to `target` through a 14-byte absolute-jump stub. Returns the old callee, or 0.
@@ -173,7 +230,7 @@ inline uintptr_t redirect_call(uintptr_t site, void *target)
     if (!read(site, op) || op != 0xE8 || !read(site + 1, rel))
         return 0;
     uintptr_t old = site + 5 + rel;
-    uint8_t *stub = alloc_near(site, 0x1000);
+    uint8_t *stub = alloc_near(site, 14);
     if (!stub)
         return 0;
     const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};              // jmp qword [rip+0]

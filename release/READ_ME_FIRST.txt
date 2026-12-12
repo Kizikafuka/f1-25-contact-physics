@@ -1,4 +1,4 @@
-Contact Physics for F1 25 - Swofty Launcher addon (kizi.ai-tweaks) v1.3.3 - EXPERIMENTAL
+Contact Physics for F1 25 - Swofty Launcher addon (kizi.ai-tweaks) v1.6.0 - EXPERIMENTAL
 ==========================================================================================
 
 Every car-to-car touch gets a rigid-body response: the push comes from both cars' mass and inertia at the point where they

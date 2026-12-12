@@ -101,6 +101,11 @@ SWOFTY_SETTING(std::string_view, damage_boost, "normal");
 // model in 0.6.1 - 0.7.3. "classic" = the 0.5.x contact (the spin / twitch / rear-hit / lift / wheel push below), back as a
 // choice in 0.8.0 because players missed the flying on tyre contact. Walls, aero loss and damage work with both.
 SWOFTY_SETTING(std::string_view, physics_mode, "realistic");
+// 1.6.0 prototype: how Rigid body sizes a hit's bounce and friction. "angle" = Knight & Bernard (2003): by the angle of attack,
+// e 0.3 glancing -> 0.05 head-on, friction 0.3 -> 0, for walls and body-on-body hits, plus the game solver's extra parting
+// speed taken back (Catto 2006); "speed" = the 1.5 values (by closing speed, wall bounce capped at 0.125). See
+// kizi_contact_sim.hpp (knight_values). Tyre on tyre is the same in both.
+SWOFTY_SETTING(std::string_view, impact_model, "angle");
 // 1.1.0 overhaul: "Crashes" replaces the six Rigid body presets (1.0 presets scaled every touch: taps bounced and grabbed,
 // "stiff", while big crashes still looked tame). Touches now use real values for every level (see kizi_contact_sim.hpp);
 // the level only changes what happens in a crash:
@@ -137,9 +142,9 @@ std::string_view level_name()
 Crash crash()
 {
     std::string_view v = level_name();
-    return v == "realistic"   ? Crash{1.0f, 1.0f, 5.0f, 0.0f, 0.3f, 70.0f, 1.0f, 5.0f, 9.81f, 0.4f, 0.35f, 0.4f, 0.0f, 0.0f, 1.0f}
-           : v == "hollywood" ? Crash{2.2f, 3.0f, 10.0f, -0.3f, 0.05f, 260.0f, 3.0f, 8.0f, 6.5f, 0.65f, 0.7f, 1.0f, 4.5f, 260.0f, 0.0f}
-                              : Crash{1.4f, 1.8f, 7.0f, 0.0f, 0.12f, 150.0f, 1.8f, 6.0f, 9.81f, 0.5f, 0.55f, 0.7f, 2.7f, 150.0f, 0.5f};
+    return v == "realistic"   ? Crash{1.0f, 1.0f, 5.0f, 0.0f, 0.3f, 70.0f, 1.0f, 5.0f, 9.81f, 0.4f, 0.35f, 0.4f, 0.7f, 0.0f, 1.0f}
+           : v == "hollywood" ? Crash{2.2f, 3.0f, 10.0f, -0.3f, 0.05f, 260.0f, 3.0f, 8.0f, 6.5f, 0.65f, 0.7f, 1.0f, 1.5f, 260.0f, 0.0f}
+                              : Crash{1.4f, 1.8f, 7.0f, 0.0f, 0.12f, 150.0f, 1.8f, 6.0f, 9.81f, 0.5f, 0.55f, 0.7f, 1.0f, 150.0f, 0.5f};
 }
 // Per-level numbers (1.0.1), to tell the levels apart from a log: every touch counts for the level that was on (0-2, 3 =
 // Classic). Printed for a level when P leaves it, and every 5 minutes for all that had touches.
@@ -193,10 +198,17 @@ inline float damage_boost()
     return v == "normal" ? 1.0f : v == "high" ? 2.0f : 0.0f;
 }
 inline std::string_view safety_limits() { return "all"; }     // soft touches; the launch cap comes from the level
+inline bool knight() { return ::impact_model.get() == "angle"; }   // 1.6.0
+int car_id(uint64_t veh);                          // 1.6.0: for the knight check lines (defined at the end of this file)
+bool replay();
 inline void lifted(uint64_t body, float dv) { sim_lifted(body, dv); }
 }  // namespace sim::cfg
 #define KIZI_SIM_EMBED 1
 #define KIZI_SIM_HEAVY 1
+// 1.3.5: a site mixin by binding name (the launcher's SWOFTY_SITE needs the newer Game API headers; this registers the same record)
+#define SWOFTY_SITE_ID(id, name)                                                                                         namespace name##_ns {                                                                                                void handler(swofty::Context &c);                                                                                    void entry(SwoftyContext *c) { handler(*c); }                                                                        const ::swofty::detail::mixin reg{id, SWOFTY_MIXIN_SITE, 0, reinterpret_cast<void *>(&entry), nullptr};             }                                                                                                                    void name##_ns::handler(swofty::Context &c)
+
+#define KIZI_SIM_LAUNCHER_SITE 1                   // 1.3.5: kizi_contact_sim.hpp hooks its exit through the launcher
 #define SIM_TAG "[ai-tweaks] realistic:"
 #include "kizi_contact_sim.hpp"
 
@@ -229,8 +241,6 @@ bool g_wrote_push, g_wrote_soft;                   // only put the game's values
 //    and the AI barely moves on contact. The `mov rcx,[rip+slot]` that starts the ASSIST_A pattern (rsi = contact)
 //    jumps to a stub that runs our in-step hook, then does that mov and jumps back. (The equal-weight option that used to
 //    set the ratio to 1.0 here was removed in 0.5.5: it made the physics feel wrong. The flag byte stays 0.)
-uint8_t *g_eq_flag;                                // 1 = equal weight on (read by the stub)
-uint32_t *g_eq_count;                              // contacts made equal weight (the stub counts them)
 
 // 4. Contact log (testing). The stub also records every contact the handler sees, before the ratio is changed:
 //    {contact, car A (rdi), car B (rbx), the game's ratio}, in a ring the worker reads. A car's physics object is
@@ -243,108 +253,34 @@ struct Rec {
 };
 static_assert(sizeof(Rec) == 64);
 constexpr uint32_t RING = 2048;                    // entries (power of two)
-uint8_t *g_log_flag;                               // 1 = record (read by the stub)
-uint32_t *g_log_next;                              // entries written so far (the stub counts)
-Rec *g_ring;
+std::atomic<uint32_t> g_log_next;                  // entries written so far
+Rec g_ring_buf[RING];
+Rec *g_ring = g_ring_buf;                          // 1.3.5: always there (the launcher's site hook fills it)
 
 void on_record(uint64_t contact, uint64_t a, uint64_t b);   // in-step hook (below)
 
-bool install_equal_weight(uintptr_t hit, uintptr_t slot)
+// 1.3.4: a hook that could not be installed is logged and shown for 12 s once a session with your car is loaded (notice_tick),
+// instead of the addon quietly running with most of it off.
+std::atomic<const char *> g_hook_fail{nullptr};
+void hook_failed(const char *what)
 {
-    uint8_t first[3] = {};
-    if (!hit || !slot || !kizi::read(hit, first, 3) || first[0] != 0x48 || first[1] != 0x8B || first[2] != 0x0D)
-        return false;
-    uint8_t *m = kizi::alloc_near(hit, 4096);
-    if (!m)
-        return false;
-    uint8_t *ring = kizi::alloc_near(hit, RING * sizeof(Rec));
-    if (!ring)
-        return false;
-    uint8_t *flag = m + 2048;                          // data after the code
-    auto *count = reinterpret_cast<uint32_t *>(m + 2052);
-    uint8_t *lflag = m + 2056;
-    auto *lnext = reinterpret_cast<uint32_t *>(m + 2060);
-    uint8_t *p = m;
-    auto rel = [](uint8_t *from_next, void *to) { return int32_t(static_cast<uint8_t *>(to) - from_next); };
-    auto put32 = [&](int32_t v) { memcpy(p, &v, 4), p += 4; };
-    auto put64 = [&](uint64_t v) { memcpy(p, &v, 8), p += 8; };
-    // contact log: if (lflag) { i = lnext++ (atomic); ring[i % RING] = {rsi, rdi, rbx, [rsi+64h]}; }
-    *p++ = 0x80, *p++ = 0x3D;                          // cmp byte [rip+lflag],0
-    put32(rel(p + 5, lflag));
-    *p++ = 0x00;
-    uint8_t *skip = p + 1;
-    *p++ = 0x74, *p++ = 0x00;                          // je skip (patched below)
-    *p++ = 0x50, *p++ = 0x52;                          // push rax; push rdx
-    *p++ = 0xB8, put32(1);                             // mov eax,1
-    *p++ = 0xF0, *p++ = 0x0F, *p++ = 0xC1, *p++ = 0x05; // lock xadd [rip+lnext],eax
-    put32(rel(p + 4, lnext));
-    *p++ = 0x25, put32(int32_t(RING - 1));             // and eax,RING-1
-    *p++ = 0xC1, *p++ = 0xE0, *p++ = 0x06;             // shl eax,6 (64-byte entries)
-    *p++ = 0x48, *p++ = 0x8D, *p++ = 0x15;             // lea rdx,[rip+ring]
-    put32(rel(p + 4, ring));
-    *p++ = 0x48, *p++ = 0x01, *p++ = 0xC2;             // add rdx,rax
-    *p++ = 0x48, *p++ = 0x89, *p++ = 0x32;             // mov [rdx],rsi
-    *p++ = 0x48, *p++ = 0x89, *p++ = 0x7A, *p++ = 0x08; // mov [rdx+8],rdi
-    *p++ = 0x48, *p++ = 0x89, *p++ = 0x5A, *p++ = 0x10; // mov [rdx+16],rbx
-    *p++ = 0x8B, *p++ = 0x46, *p++ = 0x64;             // mov eax,[rsi+64h]
-    *p++ = 0x89, *p++ = 0x42, *p++ = 0x18;             // mov [rdx+24],eax
-    for (uint8_t o : {0x70, 0x78, 0x80, 0x88}) {       // contact point and normal: mov rax,[rsi+o]; mov [rdx+o-50h],rax
-        *p++ = 0x48, *p++ = 0x8B, *p++ = 0x86, put32(o);
-        *p++ = 0x48, *p++ = 0x89, *p++ = 0x42, *p++ = uint8_t(o - 0x50);
-    }
-    *p++ = 0x5A, *p++ = 0x58;                          // pop rdx; pop rax
-    *skip = uint8_t(p - (skip + 1));
-    *p++ = 0x80, *p++ = 0x3D;                          // cmp byte [rip+flag],0
-    put32(rel(p + 5, flag));
-    *p++ = 0x00;
-    *p++ = 0x74, *p++ = 0x0E;                          // je +14: skip the store and the count
-    *p++ = 0xC7, *p++ = 0x46, *p++ = 0x64;             // mov dword [rsi+64h],3F800000h (1.0f)
-    put32(0x3F800000);
-    *p++ = 0xF0, *p++ = 0xFF, *p++ = 0x05;             // lock inc dword [rip+count]
-    put32(rel(p + 4, count));
-    // in-step hook: on_record(contact = rsi, car A = rdi, car B = rbx) on the physics thread. Align the stack, keep every
-    // volatile register the handler may still use (rax, rdx, r8-r11, xmm0-5).
-    for (uint8_t b : {0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00})
-        *p++ = b;                                      // push rbp; mov rbp,rsp; and rsp,-16; sub rsp,100h
-    const uint8_t gp_save[6][5] = {{0x48, 0x89, 0x44, 0x24, 0x20}, {0x48, 0x89, 0x54, 0x24, 0x28},
-                                   {0x4C, 0x89, 0x44, 0x24, 0x30}, {0x4C, 0x89, 0x4C, 0x24, 0x38},
-                                   {0x4C, 0x89, 0x54, 0x24, 0x40}, {0x4C, 0x89, 0x5C, 0x24, 0x48}};
-    for (auto &i : gp_save)
-        for (uint8_t b : i)
-            *p++ = b;                                  // mov [rsp+20h..48h],rax/rdx/r8/r9/r10/r11
-    for (int i = 0; i < 6; i++) {                      // vmovaps [rsp+50h+16i],xmm_i
-        *p++ = 0xC5, *p++ = 0xF8, *p++ = 0x29, *p++ = uint8_t(0x84 | (i << 3)), *p++ = 0x24;
-        put32(0x50 + 16 * i);
-    }
-    for (uint8_t b : {0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA, 0x49, 0x89, 0xD8})
-        *p++ = b;                                      // mov rcx,rsi; mov rdx,rdi; mov r8,rbx
-    *p++ = 0x48, *p++ = 0xB8, put64(reinterpret_cast<uint64_t>(&on_record)); // mov rax,on_record
-    *p++ = 0xFF, *p++ = 0xD0;                          // call rax
-    for (int i = 0; i < 6; i++) {                      // vmovaps xmm_i,[rsp+50h+16i]
-        *p++ = 0xC5, *p++ = 0xF8, *p++ = 0x28, *p++ = uint8_t(0x84 | (i << 3)), *p++ = 0x24;
-        put32(0x50 + 16 * i);
-    }
-    const uint8_t gp_load[6][5] = {{0x48, 0x8B, 0x44, 0x24, 0x20}, {0x48, 0x8B, 0x54, 0x24, 0x28},
-                                   {0x4C, 0x8B, 0x44, 0x24, 0x30}, {0x4C, 0x8B, 0x4C, 0x24, 0x38},
-                                   {0x4C, 0x8B, 0x54, 0x24, 0x40}, {0x4C, 0x8B, 0x5C, 0x24, 0x48}};
-    for (auto &i : gp_load)
-        for (uint8_t b : i)
-            *p++ = b;
-    *p++ = 0x48, *p++ = 0x89, *p++ = 0xEC, *p++ = 0x5D; // mov rsp,rbp; pop rbp
-    *p++ = 0x48, *p++ = 0xB9;                          // mov rcx,slot
-    put64(slot);
-    *p++ = 0x48, *p++ = 0x8B, *p++ = 0x09;             // mov rcx,[rcx]  (= the original mov rcx,[rip+slot])
-    *p++ = 0xFF, *p++ = 0x25, put32(0);                // jmp [rip+0] -> hit+7
-    put64(hit + 7);
-    FlushInstructionCache(GetCurrentProcess(), m, 4096);
-    g_eq_flag = flag, g_eq_count = count;
-    *g_eq_flag = 0;
-    g_log_flag = lflag, g_log_next = lnext, g_ring = reinterpret_cast<Rec *>(ring);
-    *g_log_flag = 1;                                   // the contact spin reads the ring too
-    uint8_t jump[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};  // jmp stub; nop; nop (7 bytes, as the mov)
-    int32_t r = int32_t(reinterpret_cast<intptr_t>(m) - intptr_t(hit + 5));
-    memcpy(jump + 1, &r, 4);
-    return kizi::patch_code(hit, jump, 7);
+    const char *none = nullptr;
+    g_hook_fail.compare_exchange_strong(none, what);
+    swofty::log("[ai-tweaks] %s hook could NOT be installed - that part of Contact Physics is off this launch", what);
+}
+
+// 1.3.5: the contact hook runs through the launcher's own site hook (site_Car_ContactModify_AssistCheck, Swofty binding from
+// PR #1637): the handler sees the registers at the `mov rcx,[rip+slot]` that starts the ASSIST_A pattern (rsi = contact, rdi =
+// car A, rbx = car B), right before the game's assist check. 1.3.4 and older patched that spot with an own stub.
+SWOFTY_SITE_ID("site_Car_ContactModify_AssistCheck", contact_site)
+{
+    uint64_t contact = c.rsi, a = c.rdi, b = c.rbx;
+    Rec &r = g_ring[g_log_next.fetch_add(1) & (RING - 1)];
+    r.contact = contact, r.a = a, r.b = b;
+    memcpy(&r.ratio, reinterpret_cast<const void *>(contact + 0x64), 4);
+    memcpy(r.point, reinterpret_cast<const void *>(contact + 0x70), 16);
+    memcpy(r.normal, reinterpret_cast<const void *>(contact + 0x80), 16);
+    on_record(contact, a, b);
 }
 
 uintptr_t slot_of(const char *pattern, const char *what)
@@ -489,9 +425,7 @@ int g_ai_ai, g_ai_you;                             // touches in the last 30 s
 
 void log_contacts()
 {
-    if (!g_ring || !g_log_next)
-        return;
-    uint32_t end = *g_log_next;
+    uint32_t end = g_log_next.load();
     if (end - g_read > RING)
         g_read = end - RING;                       // fell behind: skip the overwritten part
     DWORD now = GetTickCount();
@@ -662,12 +596,13 @@ CarTag car_tag(uint64_t veh)                      // "YOU" or "AI 12"
 // a touch happens at.
 using AddPunctureFn = uint8_t (*)(void *mgr, uint32_t vehicle, void *tyre);
 AddPunctureFn g_add_puncture;
-std::atomic<int> g_punctures{0};
+std::atomic<int> g_punctures{0}, g_punct_cut{0}, g_punct_rub{0};
 
 float puncture_chance()
 {
     std::string_view v = puncture.get();
-    return v == "rare" ? 0.25f : v == "sometimes" ? 0.5f : v == "often" ? 0.85f : 0.0f;   // 0.9.6: harsher
+    // 1.4.2: 0.25/0.5/0.85 punctured about 1 touch in 6 on Rare (a user's race). Real F1: tyres rubbing almost never puncture.
+    return v == "rare" ? 0.08f : v == "sometimes" ? 0.2f : v == "often" ? 0.4f : 0.0f;
 }
 
 uint32_t g_rng = 2463534242u;
@@ -803,6 +738,8 @@ struct Snap {
     uint64_t body;
     float peak;                                    // rad/s, signed
     DWORD start;
+    float base = 0;                                // 1.5.0: yaw rate the peak adds to (a tap); 0 = the peak is the rate (a break)
+    DWORD ramp = 120, hold = 500, end = 900;       // ms: up to the peak, held, faded out by `end`
 };
 std::vector<Snap> g_snaps;
 // Flights (1.1.1). An F1 car's downforce comes mostly from its floor, which only works a few centimetres off the road: a car
@@ -1322,6 +1259,100 @@ void player_jolt(uint64_t contact, uint64_t you, uint64_t other, DWORD now, floa
     g_jolts++;
     add_max(g_jolt_max, std::fabs(dw));
 }
+// --- floor and sidepod damage from car hits (1.5.0) ----------------------------------------------------------------------
+// The game keeps body damage per part mesh: F1BodyDamage [veh+0x5e0], meshes at +0x58..+0x60, 0x60 bytes each: +0 the part's
+// handling record (char* name at +0x10, AeroLoss +0x2c, DragGain +0x30, CoolantLoss +0x34), u16 current +0x58 / max +0x5a
+// (100). Every car step it sums min(1, current/max) x AeroLoss (and DragGain, CoolantLoss) over the meshes into the car's
+// downforce loss (0x144654b9f, Steam 1.0.145; Swofty RE: Car_DamageMeshes_Init, CarDamageBodyPart). 2026 handling:
+// floor_damage_l/r 5 % downforce each at full damage, sidepod_fl/fr 5 % + 1 % drag + coolant. Car_BodyDamage_OnCollision
+// adds to the same counter from the solver impulse x 0.0003, almost nothing for a car hit in the side. Here a hard hit in the
+// side of the car between the axles adds a share of that side's floor (and half of it to the sidepod) by the closing speed,
+// so the car carries on but slower - like a real car with a damaged floor.
+SWOFTY_SETTING(std::string_view, floor_damage, "realistic");
+float floor_level()
+{
+    std::string_view v = floor_damage.get();
+    return v == "light" ? 0.5f : v == "realistic" ? 1.0f : v == "heavy" ? 2.0f : 0.0f;
+}
+std::atomic<int> g_floor_hits{0};
+std::atomic<float> g_floor_max{0};
+
+// The body damage mesh of `veh` whose part is named `name` (0 = none).
+uint64_t body_mesh(uint64_t veh, const char *name)
+{
+    uint64_t sys = 0, b = 0, e = 0;
+    if (!kizi::read(veh + 0x5e0, sys) || !sys || !kizi::read(sys + 0x58, b) || !kizi::read(sys + 0x60, e) || !b || e <= b ||
+        (e - b) % 0x60 || (e - b) / 0x60 > 64)
+        return 0;
+    size_t n = strlen(name);
+    for (uint64_t m = b; m < e; m += 0x60) {
+        uint64_t part = 0, str = 0;
+        char s[32] = {};
+        if (kizi::read(m, part) && part && kizi::read(part + 0x10, str) && str && kizi::read(str, s, n + 1) && !memcmp(s, name, n + 1))
+            return m;
+    }
+    return 0;
+}
+
+// Adds `share` of a mesh's max to its damage (capped at the max). Returns the damage after it (0..1), -1 = not added.
+float add_body_damage(uint64_t mesh, float share)
+{
+    uint16_t cur = 0, mx = 0;
+    if (!mesh || !kizi::read(mesh + 0x58, cur) || !kizi::read(mesh + 0x5a, mx) || !mx || mx > 10000)
+        return -1.0f;
+    int to = std::min<int>(cur + int(share * mx + 0.5f), mx);
+    if (to <= cur)
+        return -1.0f;
+    uint16_t w = uint16_t(to);
+    if (!kizi::write(mesh + 0x58, &w, 2))
+        return -1.0f;
+    return float(to) / mx;
+}
+
+// A touch at `pt` with closing speed `impact` (m/s): if it is in the side of `veh` between its axles, damage that side's floor.
+void floor_hit(uint64_t veh, const float pt[3], float impact)
+{
+    float lvl = floor_level();
+    if (lvl <= 0 || impact < 3.0f)
+        return;
+    uint64_t body = body_of(veh), set = 0;
+    float pos[3], fw[3], lf[3];
+    if (!body || !kizi::read(body + 0x1c0, pos, 12) || !kizi::read(body + 0x1b0, fw, 12) || !kizi::read(body + 0x190, lf, 12) ||
+        !kizi::read(veh + 0x580, set) || !set)
+        return;
+    V3 f{fw[0], fw[1], fw[2]}, l{lf[0], lf[1], lf[2]};
+    if (len(f) < 0.5f || len(l) < 0.5f)
+        return;
+    float xr = 0, xf = 0;
+    int nr = 0, nf = 0;
+    for (int i = 0; i < 4; i++) {                  // 0/1 rear, 2/3 front: where the axles are along the car
+        uint64_t w = 0;
+        float wp[3];
+        if (!kizi::read(set + 0x70 + 8 * i, w) || !w || !kizi::read(w + 0x2f0, wp, 12))
+            continue;
+        float x = dot({wp[0] - pos[0], wp[1] - pos[1], wp[2] - pos[2]}, f);
+        (i < 2 ? xr : xf) += x, (i < 2 ? nr : nf)++;
+    }
+    if (!nr || !nf)
+        return;
+    xr /= nr, xf /= nf;
+    V3 d{pt[0] - pos[0], pt[1] - pos[1], pt[2] - pos[2]};
+    float x = dot(d, f), y = dot(d, l);
+    if (x < xr + 0.45f || x > xf - 0.45f || std::fabs(y) < 0.3f)
+        return;                                    // at a wheel, the nose or the gearbox, or under the middle of the car
+    // Realistic: from 3 m/s closing (11 km/h), a whole floor side at 15 m/s (54 km/h); a typical 5 m/s side bump = 17 %.
+    float share = lvl * std::clamp((impact - 3.0f) / 12.0f, 0.0f, 1.0f);
+    bool left = y > 0;
+    float fl = add_body_damage(body_mesh(veh, left ? "floor_damage_l" : "floor_damage_r"), share);
+    float sp = add_body_damage(body_mesh(veh, left ? "sidepod_fl" : "sidepod_fr"), share * 0.5f);
+    if (fl < 0 && sp < 0)
+        return;
+    g_floor_hits++;
+    add_max(g_floor_max, share * 100.0f);
+    feed("%s FLOOR %s +%.0f%%  NOW %.0f%%", car_tag(veh).s, left ? "LEFT" : "RIGHT", double(share * 100.0f),
+         double(std::max(fl, 0.0f) * 100.0f));
+}
+
 std::map<std::pair<uint64_t, uint64_t>, DWORD> g_seen;   // pair -> last record time (a touch = no gap > 300 ms)
 
 // Runs INSIDE the contact handler, on the game's physics thread, for every record (the stub calls it). The kick is
@@ -1386,13 +1417,18 @@ void on_record(uint64_t contact, uint64_t a, uint64_t b)
             // 0.9.6: by the cars' speed (from 40 km/h, full at 150) and the hit (from 0.3 m/s closing, full at 2 m/s). Until 0.9.5
             // it went by the difference in speed, only a few km/h in racing contact, so punctures almost never happened.
             float kmh = std::max(len({va2[0], va2[1], va2[2]}), len({vb2[0], vb2[1], vb2[2]})) * 3.6f;
-            float c = pc * std::clamp((kmh - 40.0f) / 110.0f, 0.0f, 1.0f) * std::clamp((impact - 0.3f) / 1.7f, 0.0f, 1.0f);
-            if (c > 0) {
-                if (!ha || puncture_you)
-                    puncture_wheel(a, pt, c);
-                if (!hb || puncture_you)
-                    puncture_wheel(b, pt, c);
-            }
+            // 1.4.2: the full chance came at 2 m/s closing (7 km/h, an ordinary racing tap). Now from 1 m/s, full at 6 m/s (22 km/h).
+            // 1.5.0: real punctures come from a wing endplate or a carbon edge cutting the tyre; two tyres rubbing hardly ever
+            // cut. A tyre hit by the other car's bodywork (its contact point not at one of its tyres) gets the full chance, from
+            // 0.5 m/s closing, full at 4 m/s (14 km/h); tyre on tyre a third of it, from 1 m/s, full at 6 m/s.
+            float sp = std::clamp((kmh - 40.0f) / 110.0f, 0.0f, 1.0f);
+            float cut = pc * sp * std::clamp((impact - 0.5f) / 3.5f, 0.0f, 1.0f);
+            float rub = pc * 0.33f * sp * std::clamp((impact - 1.0f) / 5.0f, 0.0f, 1.0f);
+            bool ta = wheel_near(a, pt, 0.45f), tb = wheel_near(b, pt, 0.45f);
+            if (ta && (!ha || puncture_you) && puncture_wheel(a, pt, tb ? rub : cut))
+                (tb ? g_punct_rub : g_punct_cut)++;
+            if (tb && (!hb || puncture_you) && puncture_wheel(b, pt, ta ? rub : cut))
+                (ta ? g_punct_rub : g_punct_cut)++;
         }
     }
     {                                              // 1.2.1: always (the launch); rear_hit checks the break setting itself
@@ -1402,6 +1438,12 @@ void on_record(uint64_t contact, uint64_t a, uint64_t b)
                 rear_hit(a, b, pt, impact);
             if (!hb || jump_you)
                 rear_hit(b, a, pt, impact);
+            if (impact >= 3.0f && floor_level() > 0) {   // 1.5.0: floor and sidepod damage (see floor_hit)
+                if (!ha || your_car.get())
+                    floor_hit(a, pt, impact);
+                if (!hb || your_car.get())
+                    floor_hit(b, pt, impact);
+            }
         }
     }
     if (level <= 0)
@@ -1493,6 +1535,8 @@ void on_record(uint64_t contact, uint64_t a, uint64_t b)
 // Keeps each extra spin alive while it fades (the AI counter-steers within a few physics steps).
 void throw_tick();                                 // 1.2.7, loose wheels (below)
 bool throws_waiting();
+void tapwatch_tick();                              // 1.5.0 log (below)
+bool tapwatch_busy();
 
 void spin_worker()
 {
@@ -1508,22 +1552,25 @@ void spin_worker()
             slide_done(sl);
         slid.clear();
         throw_tick();                                // 1.2.7: loose wheels waiting to be thrown clear (own lock)
+        tapwatch_tick();                             // 1.5.0 log: what each tap did (own lock)
         std::lock_guard<std::mutex> lock(g_spin_mx);
         // 1.1.1: the time is read under the lock. Entries are stamped under it too, so none is newer than t (read before the
         // lock, a snap made meanwhile could look 49 days old and was dropped at once).
         DWORD t = GetTickCount();
-        idle = g_holds.empty() && g_snaps.empty() && g_flies.empty() && g_slides.empty() && !throws_waiting() && g_reacts.empty();
+        idle = g_holds.empty() && g_snaps.empty() && g_flies.empty() && g_slides.empty() && !throws_waiting() && g_reacts.empty() && !tapwatch_busy();
         fly_tick(t, done);
         slide_tick(t, slid);
         react_tick(clock_s());                     // 1.3.1
         for (auto it = g_snaps.begin(); it != g_snaps.end();) {
             DWORD age = t - it->start;
-            if (age >= 900) {
+            if (age >= it->end) {
                 it = g_snaps.erase(it);
                 continue;
             }
-            float f = age < 120 ? float(age) / 120.0f : age < 500 ? 1.0f : 1.0f - float(age - 500) / 400.0f;
-            float want = it->peak * f, w = 0;
+            float f = age < it->ramp ? float(age) / float(it->ramp)
+                      : age < it->hold ? 1.0f
+                                       : 1.0f - float(age - it->hold) / float(it->end - it->hold);
+            float want = it->base + it->peak * f, w = 0;
             if (kizi::read(it->body + 0x214, w) && (it->peak > 0 ? w < want : w > want))
                 kizi::write(it->body + 0x214, &want, 4);
             ++it;
@@ -2117,6 +2164,11 @@ float crash_scale(float kmh, float impact)
 // 1.2.7: from the level's launch_up (Dramatic 2.7, Hollywood 4.5, Realistic none), no longer 1.5 x its kick.
 // 1.3.3: by how hard the tyres hit: nothing at 1 m/s closing (3.6 km/h), full from 4 m/s (14 km/h). Before, a light touch got
 // half (1.3.2 test: a 1.6 m/s touch at 130 km/h launched the car behind 1.5 m/s on top of the tyre rub).
+// 1.4.2: launches were tiny (logs: 0.1-1.6 m/s) and off on Realistic. A front tyre climbing a rear tyre turns most of the
+// closing speed into upward speed at that wheel, so now: up = launch_up x 0.8 x (closing - 3 m/s), nothing under 3 m/s
+// (11 km/h: a tap is only the tyre rub), capped at launch_up x 10 m/s. launch_up is now a factor on every level: Realistic 0.7,
+// Dramatic 1.0, Hollywood 1.5 (36 km/h closing: about 3.9 / 5.6 / 8.4 m/s up). At the striker's front wheel, so the nose
+// lifts first and a half-overlapping hit also rolls the car (Hulkenberg 2018); flights / blow-over / rollovers do the rest.
 void launch(uint64_t car, const float at[3], float kmh, float impact)
 {
     float up = crash().launch_up;
@@ -2124,7 +2176,7 @@ void launch(uint64_t car, const float at[3], float kmh, float impact)
     float inv_mass = 0;
     if (up <= 0 || !g_apply_impulse || !b || !kizi::read(b + 0x438, inv_mass) || inv_mass <= 1e-6f)
         return;
-    float s = std::clamp((kmh - 60.0f) / 100.0f, 0.4f, 1.0f) * std::clamp((impact - 1.0f) / 3.0f, 0.0f, 1.0f);
+    float s = std::clamp((kmh - 40.0f) / 80.0f, 0.5f, 1.0f) * std::clamp(0.8f * (impact - 3.0f), 0.0f, 10.0f);
     if (s <= 0.0f)
         return;
     alignas(16) float J[4] = {0, up * s / inv_mass, 0, 0};
@@ -2195,6 +2247,126 @@ float snap(uint64_t victim, const float corner[3], float kmh, int idx)
     return std::fabs(peak) * 57.2958f;
 }
 
+// Tap turn (1.5.0). A front tyre into the rear tyre of the car ahead can spin it without breaking anything ("tagged the rear",
+// Silverstone 2021): the push at one rear corner twists the car, and in a corner the rear tyres are already near their grip
+// limit, so the extra turn breaks them loose; on a straight the driver catches it. The contact solver gives the push, but a
+// tyre-on-tyre normal is mostly vertical / sideways and the AI corrects within a step, so a tap hardly turned a car (1.5.0
+// test: 38-69 deg/s peaks). Here the car's yaw rate gets an extra turn, once, in the direction a forward push at that rear
+// corner turns it (torque of a force along the car's travel, applied at the corner; the opposite of the snap's drag):
+// 22 deg/s per m/s of closing (held, see below), x0.3 on a straight up to x1 when the car is cornering at 3 g (speed x yaw rate), x the
+// level (realistic 1, dramatic 1.3, hollywood 1.8), at most 110 / 140 / 200 deg/s. No lift and only a short hold: the car's own tyres and
+// driver decide whether it spins. Called inside on_record (g_spin_mx held).
+std::atomic<int> g_taps{0};
+std::atomic<float> g_tap_max{0};
+// 1.5.0 log: what each tap did. The tapped car is watched for 3 s (every 20 ms): the largest slip angle (where it points vs
+// where it goes) and yaw rate it reached, then one line says whether it spun (90+ deg), slid and was caught (20 - 90) or only
+// wobbled. Own lock: the spin worker reads it before it takes g_spin_mx.
+struct TapWatch {
+    uint64_t body;
+    int car, by;
+    bool you;
+    DWORD start, last;
+    float dps, kmh, closing, cg, slip_max, w_max;
+};
+std::mutex g_tapw_mx;
+std::vector<TapWatch> g_tapw;
+std::atomic<int> g_tapw_n{0}, g_tap_spun{0}, g_tap_slid{0}, g_tap_caught{0};
+bool tapwatch_busy() { return g_tapw_n.load() != 0; }
+void tapwatch_tick()
+{
+    if (!g_tapw_n.load())
+        return;
+    std::vector<TapWatch> done;
+    {
+        std::lock_guard<std::mutex> lock(g_tapw_mx);
+        DWORD t = GetTickCount();
+        for (auto it = g_tapw.begin(); it != g_tapw.end();) {
+            if (int(t - it->last) >= 20) {
+                it->last = t;
+                float v[3], f[3], w = 0;
+                if (kizi::read(it->body + 0x220, v, 12) && kizi::read(it->body + 0x1b0, f, 12) &&
+                    kizi::read(it->body + 0x214, w) && std::isfinite(w)) {
+                    float sp = std::hypot(v[0], v[2]), fl = std::hypot(f[0], f[2]);
+                    if (sp > 3.0f && fl > 0.3f)
+                        it->slip_max = std::max(it->slip_max,
+                            std::acos(std::clamp((v[0] * f[0] + v[2] * f[2]) / (sp * fl), -1.0f, 1.0f)) * 57.2958f);
+                    it->w_max = std::max(it->w_max, std::fabs(w) * 57.2958f);
+                }
+            }
+            if (int(t - it->start) >= 3000) {
+                done.push_back(*it);
+                it = g_tapw.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        g_tapw_n = int(g_tapw.size());
+    }
+    for (auto &d : done) {
+        if (in_replay())
+            continue;                              // a replay moved the car, not the tap
+        const char *what = d.slip_max >= 90.0f ? "SPUN" : d.slip_max >= 20.0f ? "slid, caught" : "wobble, caught";
+        (d.slip_max >= 90.0f ? g_tap_spun : d.slip_max >= 20.0f ? g_tap_slid : g_tap_caught)++;
+        swofty::log("[ai-tweaks] tap result: car %d (%s), tapped by car %d at %.0f km/h (closing %.1f m/s, cornering %.1f g, "
+                    "+%.0f deg/s given) -> %s: largest slip %.0f deg, largest yaw rate %.0f deg/s in 3 s",
+                    d.car, d.you ? "YOU" : "AI", d.by, d.kmh, d.closing, d.cg, d.dps, what, d.slip_max, d.w_max);
+        if (contact_log.get())
+            feed("CAR %d TAP: %s (SLIP %.0f DEG)", d.car, d.slip_max >= 90.0f ? "SPUN" : d.slip_max >= 20.0f ? "SLID" : "CAUGHT",
+                 double(d.slip_max));
+    }
+}
+float tap_turn(uint64_t victim, uint64_t striker, const float corner[3], float impact)
+{                                                  // returns the extra yaw rate (deg/s), 0 = none
+    if (impact < 1.0f)
+        return 0.0f;
+    uint64_t b = body_of(victim);
+    float pos[3], vel[3], up[3], w = 0;
+    if (!b || !kizi::read(b + 0x1c0, pos, 12) || !kizi::read(b + 0x220, vel, 12) || !kizi::read(b + 0x1a0, up, 12) ||
+        !kizi::read(b + 0x214, w) || !std::isfinite(w))
+        return 0.0f;
+    V3 r{corner[0] - pos[0], corner[1] - pos[1], corner[2] - pos[2]}, v{vel[0], vel[1], vel[2]};
+    float vl = len(v);
+    if (vl < 5.0f)
+        return 0.0f;
+    V3 F{v.x / vl, v.y / vl, v.z / vl};
+    V3 tq{r.y * F.z - r.z * F.y, r.z * F.x - r.x * F.z, r.x * F.y - r.y * F.x};
+    float sign = tq.x * up[0] + tq.y * up[1] + tq.z * up[2] >= 0 ? 1.0f : -1.0f;
+    std::string_view lv = level_name();
+    float lvl = lv == "hollywood" ? 1.8f : lv == "dramatic" ? 1.3f : 1.0f;
+    float cap = lv == "hollywood" ? 200.0f : lv == "dramatic" ? 140.0f : 110.0f;
+    float corner_g = vl * std::fabs(w) / 9.81f;    // lateral acceleration of the car's turn
+    float bend = std::clamp(corner_g / 3.0f, 0.0f, 1.0f);
+    float dps = std::min(cap, 22.0f * impact * (0.3f + 0.7f * bend) * lvl);
+    float to = w + sign * dps / 57.2958f;
+    if (!kizi::write(b + 0x214, &to, 4))           // in this physics step, like the game's own impulse
+        return 0.0f;
+    // 1.5.0 test 2: a one-step turn was cancelled by the tyres and the AI within half a second (13 taps, no spin). The turn is
+    // now held (at least that yaw rate) for 80 ms on a straight up to 250 ms mid-corner, faded out over 200 ms more, so a hard
+    // tap in a corner has time to take the rear past its grip; the snap worker does it (a break's snap replaces it).
+    DWORD hold = DWORD(80 + 170 * bend);
+    g_snaps.erase(std::remove_if(g_snaps.begin(), g_snaps.end(), [&](const Snap &s) { return s.body == b; }), g_snaps.end());
+    g_snaps.push_back({b, sign * dps / 57.2958f, GetTickCount(), w, 1, hold, hold + 200});
+    g_taps++;
+    add_max(g_tap_max, dps);
+    {
+        std::lock_guard<std::mutex> lock(g_tapw_mx);
+        g_tapw.erase(std::remove_if(g_tapw.begin(), g_tapw.end(), [&](const TapWatch &x) { return x.body == b; }),
+                     g_tapw.end());
+        if (g_tapw.size() < 32) {
+            DWORD now = GetTickCount();
+            g_tapw.push_back({b, car_id(victim), car_id(striker), human(victim), now, now - 20, dps, vl * 3.6f, impact,
+                              corner_g, 0.0f, std::fabs(w) * 57.2958f});
+        }
+        g_tapw_n = int(g_tapw.size());
+    }
+    if (contact_log.get())
+        swofty::log("[ai-tweaks] tap: car %d (%s) rear tyre tapped at %.0f km/h (closing %.1f m/s, cornering %.1f g) -> +%.0f deg/s "
+                    "turn (crashes %.*s)", car_id(victim), human(victim) ? "YOU" : "AI", vl * 3.6f, impact, corner_g, dps,
+                    int(lv.size()), lv.data());
+    feed("%s TAPPED  TURN +%.0f DEG/S", car_tag(victim).s, double(dps));
+    return dps;
+}
+
 void rear_hit(uint64_t victim, uint64_t striker, const float pt[3], float impact)
 {
     float base = rear_break_chance();
@@ -2238,11 +2410,15 @@ void rear_hit(uint64_t victim, uint64_t striker, const float pt[3], float impact
     float kmh = len({v[0], v[1], v[2]}) * 3.6f;
     if (impact >= 1.0f && (!human(striker) || your_car.get()))
         launch(striker, swheel, kmh, impact);      // wheel over wheel: the car behind climbs and flies
+    if (realistic())
+        tap_turn(victim, striker, wpos, impact);            // 1.5.0: the car ahead twists (a break's snap below takes over)
     // 1.2.1: the launch is contact physics and always runs; the break needs the setting, and not Terminal Damage's model
     if (base <= 0 || td_owns_suspension(victim) || !kizi::read(victim + 0x5d0, comp) || !comp)
         return;
     // 0.9.6 (experiment, "every collision should cost"): from 60 km/h (full at 160) and from 0.3 m/s closing (full at 2 m/s);
-    float p = base * std::clamp((kmh - 60.0f) / 100.0f, 0.0f, 1.0f) * std::clamp((impact - 0.3f) / 1.7f, 0.0f, 1.0f);
+    // 1.4.2: a tap broke rear corners all the time (full chance at 2 m/s = 7 km/h closing). Real F1: a light tyre-to-tyre touch
+    // from behind leaves the rear intact; it takes a real hit. Now none under 2 m/s, full from 8 m/s (29 km/h).
+    float p = base * std::clamp((kmh - 60.0f) / 100.0f, 0.0f, 1.0f) * std::clamp((impact - 2.0f) / 6.0f, 0.0f, 1.0f);
     if (p <= 0)
         return;
     static uint64_t last_car[32];
@@ -2255,7 +2431,9 @@ void rear_hit(uint64_t victim, uint64_t striker, const float pt[3], float impact
     float roll = jump_rnd();
     float thr = susp_threshold(comp);
     if (roll >= p || thr <= 0) {
-        if (impact >= 1.5f && level_name() != "realistic")   // 1.2.7: not on Realistic, where the hit itself is real
+        // 1.5.0: Hollywood only (was Dramatic too). On Dramatic an intact car got a break-style kick and spun as if its corner
+        // had failed (user report); now it only snaps round when the corner really breaks. The collision itself stays real.
+        if (impact >= 3.0f && level_name() == "hollywood")
             break_kick_at(victim, striker, wpos, kmh, impact, 0.4f);   // a hard hit that did not break it still jolts the car
         return;
     }
@@ -2363,8 +2541,6 @@ void watch_breaks()
 // Terminal Damage checks two addresses of the old game build and turns this off on the November 2026 build; this version
 // finds the detach function by its bytes and the wheel part vtable by searching the image for a pointer to it at slot +0xa0.
 // If the function's first bytes are not the expected ones (another addon already hooks it) nothing is installed.
-using DetachFn = uint64_t (*)(void *, uint64_t);
-DetachFn g_detach_orig;
 uintptr_t g_wheel_vt;
 std::atomic<int> g_loose{0};
 
@@ -2393,7 +2569,7 @@ bool throws_waiting() { return g_throw_wait.load() != 0; }
 
 // 1.3.3: the body comes from the detach code's own result (th.wheel, taken right when it returns). 1.2.7 - 1.3.2 looked it up
 // again at part +0x40 later, but the game clears that within a few milliseconds (1.3.2 log: every wheel "not in the physics
-// world", body 0), so no wheel was thrown at all. A body that is not within 4 m of its car is not that wheel: left alone.
+// world", body 0), so no wheel was thrown at all. A body not within 4 m of its car is not placed yet: tried again (1.3.5).
 int throw_try(Throw &th)                           // 1 = thrown, 0 = not in the world yet, -1 = never
 {
     uint64_t rb = 0, wb = th.wheel, cb = body_of(th.car), vw = 0, vc = 0;
@@ -2408,7 +2584,8 @@ int throw_try(Throw &th)                           // 1 = thrown, 0 = not in the
         !kizi::read(cb + 0x190, left, 12))
         return 0;
     if (len({wp[0] - cp[0], wp[1] - cp[1], wp[2] - cp[2]}) > 4.0f)
-        return -1;
+        return 0;                                  // 1.3.5: not placed yet (a new body sits at the origin at first): wait, up
+                                                   // to 0.5 s. 1.3.4 gave up here, so no wheel was ever thrown
     float lh = std::hypot(left[0], left[2]);
     if (lh < 0.3f)
         return -1;                                 // car on its side: no outwards
@@ -2478,7 +2655,9 @@ void throw_tick()                                  // spin_worker (every 1 ms wh
     g_throw_wait = int(g_throws.size());
 }
 
-uint64_t detach_hook(void *self, uint64_t notify)
+// 1.3.5: the launcher's own wrap of Car_WheelPart_Detach (Swofty binding from PR #1637); 1.3.4 and older patched its start.
+void (*g_detach_orig)(void *, uint8_t);
+void detach_hook(void *self, uint8_t notify)
 {
     auto part = static_cast<uint8_t *>(self);
     std::string_view mode = loose_wheels.get();
@@ -2486,7 +2665,9 @@ uint64_t detach_hook(void *self, uint64_t notify)
     uint64_t car = *reinterpret_cast<uint64_t *>(part + 0x10);
     bool loose = mode != "off" && *reinterpret_cast<uintptr_t *>(part) == g_wheel_vt && car &&
                  !*reinterpret_cast<uint64_t *>(part + 0x40) && !*reinterpret_cast<uint64_t *>(part + 0x100) && !part[0x10c] &&
-                 *node >= 0 && (mode == "all" || !human(car));
+                 *node >= 0 && (mode == "all" || !human(car)) && !in_replay();
+    // 1.5.0: never in a replay / flashback scrub. The replay plays back the recorded (tethered) wheel; a free wheel made here
+    // as well was the "wheel gone, another one gliding" bug (2026-12-08 log: 25 wheels "came off" while a replay ran).
     // 0.9.7: once per wheel part. In 0.9.4 - 0.9.6 the game called detach on the same part again and again (up to 31,000
     // times in 30 s after a pile-up) and every call took the no-tether path; now a part seen in the last 60 s is left stock.
     // 0.9.10: 10 minutes (0.9.9 logs: the game calls detach again on the same 8 parts every minute, so they were redone).
@@ -2504,7 +2685,7 @@ uint64_t detach_hook(void *self, uint64_t notify)
     int32_t keep = *node;
     if (loose)
         *node = -1;                                // the game's own "no tether node" path while the free wheel is made
-    uint64_t r = g_detach_orig(self, notify);
+    g_detach_orig(self, notify);
     if (loose) {
         *node = keep;
         g_loose++;
@@ -2523,17 +2704,189 @@ uint64_t detach_hook(void *self, uint64_t notify)
             g_throw_wait = int(g_throws.size());
         }
     }
-    return r;
+}
+const swofty::detail::mixin g_detach_reg{"Car_WheelPart_Detach", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&detach_hook),
+                                         reinterpret_cast<void **>(&g_detach_orig)};
+
+// 1.4.0: suspension damage from car hits. The game's suspension hit callback (Car_SuspensionDamage_OnCollision, Swofty binding)
+// adds to a corner's damage counter only when the other collider is NOT a car (tag CAR_): for a car it never gets a speed factor,
+// so car-to-car hits never bend a suspension (read from the Steam exe, 2026-11-29). After the game's own code we add what the
+// game's wall formula gives, with the relative speed of the two cars at the contact point:
+//   skip |normal.y| > 0.8 (ground); f = clamp(|v_rel . n| / max(SpeedThreshold, 0.5) - 1, 0, 1) (0 at the threshold, full at 2x)
+//   impact = contact+0x38 x Front/RearDamageScale x level (system +0x128, clamped to 1 for the rear, as the game does)
+//   corner from the hit body (vehicle+0x5b8 table: front +0x50/58/70/78, rear +0x40/48/60/68) and the side from the hit point
+//   along the car's left (> 0.5 m left, < -0.5 m right, between: no corner, like the game).
+SWOFTY_SETTING(std::string_view, car_hit_damage, "realistic");
+std::atomic<int> g_susp_hits{0}, g_susp_seen{0}, g_susp_slow{0}, g_susp_body{0}, g_susp_broke{0};
+std::atomic<float> g_susp_max{0};                  // largest single add, % of the break limit
+struct SuspWin {
+    uintptr_t counter = 0;
+    DWORD t = 0;
+    float share = 0;
+};
+SuspWin g_susp_win[32];
+std::mutex g_susp_mx;
+
+float car_hit_scale()
+{
+    std::string_view v = car_hit_damage.get();
+    return v == "realistic" ? 1.0f : v == "heavy" ? 2.0f : v == "light" ? 0.5f : 0.0f;
 }
 
-const char *const DETACH =
-    "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 38 03 00 00 C5 78 29 BC 24 20 03 00 00 C5 78 29 B4 24 10 03 00 00 C5 78 29 AC "
-    "24 00 03 00 00 C5 78 29 A4 24 F0 02 00 00 C5 78 29 9C 24 E0 02 00 00 C5 78 29 94 24 D0 02 00 00 C5 78 29 8C 24 C0 02 00 00 "
-    "C5 78 29 84 24 B0 02 00 00 C5 F8 29 BC 24 A0 02 00 00 C5 F8 29 B4 24 90 02 00 00 48 83 79 40 00 74 6E";
+// 1.4.1: share of the corner's break limit one car hit adds, by closing speed at the contact point (m/s along the normal).
+// Nothing below 2 m/s; Realistic: 4 m/s ~4 %, 7 m/s 25 %, 9 m/s ~50 %, 12 m/s breaks it in one hit. Light half, Heavy twice
+// (breaks from ~9 m/s). Several hits add up, so a damaged corner breaks sooner.
+float car_hit_share(float vn, float k)
+{
+    float t = std::clamp((vn - 2.0f) / 10.0f, 0.0f, 1.2f);
+    return t * t * k;
+}
+
+void (*g_susp_orig)(void *, void *);
+void susp_hook(void *sys_, void *contact_)
+{
+    g_susp_orig(sys_, contact_);
+    float k = car_hit_scale();
+    auto sys = uintptr_t(sys_), ct = uintptr_t(contact_);
+    uint64_t veh = 0, other = 0, own_body = 0, hit = 0, parts = 0, np = 0, pp = 0;
+    uint32_t tag = 0, b0 = 0, b1 = 0;
+    uint8_t flags = 0;
+    if (k <= 0 || !kizi::read(sys + 8, veh) || !veh || !kizi::read(ct + 0x30, other) || !other || !kizi::read(other, tag) ||
+        tag != 0x5f524143 || !kizi::read(veh + 0x130, flags) || !(flags & 1))
+        return;
+    if (human(veh) && !your_car.get())
+        return;
+    float n[4], pt[4], lin[4], w[4], pos[4], left[4], thr_f;
+    if (!kizi::read(ct + 0x20, np) || !kizi::read(np, n, 16) || std::fabs(n[1]) > 0.8f || !kizi::read(ct + 0x18, pp) ||
+        !kizi::read(pp, pt, 16) || !kizi::read(veh + 0x558, own_body) || !own_body || !kizi::read(own_body + 0x170, lin, 16) ||
+        !kizi::read(own_body + 0x180, w, 16) || !kizi::read(own_body + 0x1c0, pos, 16) || !kizi::read(own_body + 0x190, left, 16))
+        return;
+    auto pv = [](const float *v, const float *om, const float *r, float *out) {   // v + om x r
+        out[0] = v[0] + om[1] * r[2] - om[2] * r[1];
+        out[1] = v[1] + om[2] * r[0] - om[0] * r[2];
+        out[2] = v[2] + om[0] * r[1] - om[1] * r[0];
+    };
+    float r[3] = {pt[0] - pos[0], pt[1] - pos[1], pt[2] - pos[2]}, va[3], vb[3] = {0, 0, 0};
+    pv(lin, w, r, va);
+    uint64_t q = 0;                                // the other car's rigid body: [[[[contact+0x10]+0x18]+0x108]+0x458]+0x18
+    if (kizi::read(ct + 0x10, q) && q && kizi::read(q + 0x18, q) && q && kizi::read(q + 0x108, q) && q &&
+        kizi::read(q + 0x458, q) && q && kizi::read(q + 0x18, q) && q) {
+        uint64_t com = 0;
+        float bv[4], bw[4], bc[4];
+        if (kizi::read(q + 0x378, com) && com && kizi::read(com, bc, 16) && kizi::read(q + 0x220, bv, 16) &&
+            kizi::read(q + 0x210, bw, 16)) {
+            float rb[3] = {pt[0] - bc[0], pt[1] - bc[1], pt[2] - bc[2]};
+            pv(bv, bw, rb, vb);
+        }
+    }
+    float vn = std::fabs((va[0] - vb[0]) * n[0] + (va[1] - vb[1]) * n[1] + (va[2] - vb[2]) * n[2]);
+    g_susp_seen++;
+    // 1.4.1: per hit, a share of the corner's break limit by closing speed (see car_hit_share); the 1.4.0 game-formula
+    // amount (impulse x damage scale) came out near 0 for car hits (logs: "largest 0.00").
+    float lim = susp_threshold(sys);
+    float share = car_hit_share(vn, k);
+    float f = 0;
+    if (!lim) {                                    // threshold unreadable: 1.4.0 game formula
+        if (!kizi::read(sys + 0x28, b0) || !kizi::read(sys + 0x30, b1))
+            return;
+        uint32_t tb = b0 ^ b1;
+        memcpy(&thr_f, &tb, 4);
+        f = std::clamp(vn / std::max(thr_f, 0.5f) - 1.0f, 0.0f, 1.0f);
+    }
+    if (lim ? share <= 0 : f <= 0) {
+        g_susp_slow++;
+        return;
+    }
+    if (!kizi::read(ct + 8, hit) || !kizi::read(veh + 0x5b8, parts) || !parts)
+        return;
+    int axle = -1;                                 // 0 front, 1 rear
+    for (int o : {0x50, 0x58, 0x70, 0x78})
+        if (uint64_t e = 0; kizi::read(parts + o, e) && e == hit)
+            axle = 0;
+    for (int o : {0x40, 0x48, 0x60, 0x68})
+        if (uint64_t e = 0; axle < 0 && kizi::read(parts + o, e) && e == hit)
+            axle = 1;
+    if (axle < 0) {
+        g_susp_body++;
+        return;
+    }
+    float side = r[0] * left[0] + r[1] * left[1] + r[2] * left[2];
+    if (std::fabs(side) <= 0.5f) {
+        g_susp_body++;
+        return;
+    }
+    uintptr_t counter = sys + (axle == 0 ? (side > 0 ? 0x138 : 0x13c) : (side > 0 ? 0x130 : 0x134));
+    // 1.5.0: "front suspension toughness" applies to car hits too (it only scaled the game's own wall damage, so a car hit
+    // broke a front corner as easily as a rear one; user report). Tougher = half, Much tougher = a quarter.
+    if (axle == 0) {
+        std::string_view ft = front_tough.get();
+        share *= ft == "tougher" ? 0.5f : ft == "much" ? 0.25f : 1.0f;
+    }
+    float add = 0;
+    if (lim) {
+        // The game calls this every physics step while the cars touch: one hit = many calls. Per corner, a window of 0.4 s
+        // adds only what the hardest call in it is worth more than what was already added.
+        std::lock_guard<std::mutex> lk(g_susp_mx);
+        DWORD t = GetTickCount();
+        SuspWin *slot = nullptr, *old = &g_susp_win[0];
+        for (auto &w : g_susp_win) {
+            if (w.counter == counter && t - w.t < 400) {
+                slot = &w;
+                break;
+            }
+            if (w.t < old->t)
+                old = &w;
+        }
+        if (!slot) {
+            slot = old;
+            *slot = SuspWin{counter, t, 0};
+        }
+        if (share <= slot->share)
+            return;
+        add = (share - slot->share) * lim;
+        slot->share = share;
+    } else {
+        float imp = 0, level = 0, scale = 0;
+        uint32_t s0 = 0, s1 = 0;
+        int so = axle == 0 ? 0x38 : 0x48;
+        if (!kizi::read(ct + 0x38, imp) || !kizi::read(sys + 0x128, level) || !kizi::read(sys + so, s0) ||
+            !kizi::read(sys + so + 8, s1))
+            return;
+        uint32_t sb = s0 ^ s1;
+        memcpy(&scale, &sb, 4);
+        if (axle == 1)
+            level = std::min(level, 1.0f);
+        add = scale * imp * level * f * k;
+    }
+    if (!(add > 0) || add > 1e6f)
+        return;
+    float now = 0;
+    if (kizi::read(counter, now)) {
+        bool was_broken = lim && now >= lim;
+        now += add;
+        kizi::write(counter, &now, 4);
+        g_susp_hits++;
+        if (lim && !was_broken && now >= lim) {
+            g_susp_broke++;
+            static const char *const corner_names[4] = {"rear left", "rear right", "front left", "front right"};
+            swofty::log("[ai-tweaks] car hit: car %d (%s) %s suspension BROKEN, hit at its %s by a car at %.1f m/s closing "
+                        "(%.0f %% of the break limit added) (%.*s)", car_id(veh), human(veh) ? "YOU" : "AI",
+                        corner_names[(counter - sys - 0x130) / 4], axle == 0 ? "front" : "rear", vn, add / lim * 100.0f,
+                        int(car_hit_damage.get().size()), car_hit_damage.get().data());
+            feed("%s %s BROKEN (CAR HIT %.0f KM/H)", car_tag(veh).s, corner_names[(counter - sys - 0x130) / 4], vn * 3.6);
+        }
+        float pct = lim ? add / lim * 100.0f : add;
+        float m = g_susp_max.load();
+        while (pct > m && !g_susp_max.compare_exchange_weak(m, pct)) {
+        }
+    }
+}
+const swofty::detail::mixin g_susp_reg{"Car_SuspensionDamage_OnCollision", SWOFTY_MIXIN_WRAP, 0,
+                                       reinterpret_cast<void *>(&susp_hook), reinterpret_cast<void **>(&g_susp_orig)};
 
 void install_loose_wheels()
 {
-    uintptr_t at = kizi::scan_code(DETACH, "ai-tweaks: wheel detach");
+    uintptr_t at = swofty::api->resolve("Car_WheelPart_Detach");   // 1.3.5: the launcher hooks it; we only need the vtable
     if (!at)
         return;
     // the wheel part vtable: a pointer to the detach function at its slot +0xa0, somewhere in the image's data
@@ -2564,27 +2917,7 @@ void install_loose_wheels()
         swofty::log("[ai-tweaks] loose wheels: wheel part vtable not found (%d candidate(s)) - not used", found);
         return;
     }
-    static const uint8_t expect[19] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                                       0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x03, 0x00, 0x00};
-    uint8_t now[19] = {};
-    if (!kizi::read(at, now, 19) || memcmp(now, expect, 19)) {
-        swofty::log("[ai-tweaks] loose wheels: the detach function is already hooked (another addon) - not used");
-        return;
-    }
-    uint8_t *tramp = kizi::alloc_near(at, 64);     // the 19 moved bytes (no relative addressing), then jmp back
-    if (!tramp)
-        return;
-    memcpy(tramp, expect, 19);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};   // jmp qword [rip+0]
-    uint64_t back = at + 19, hook = reinterpret_cast<uint64_t>(&detach_hook);
-    memcpy(tramp + 19, jmp, 6), memcpy(tramp + 25, &back, 8);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 33);
-    g_detach_orig = reinterpret_cast<DetachFn>(tramp);
-    uint8_t patch[19];
-    memcpy(patch, jmp, 6), memcpy(patch + 6, &hook, 8);
-    memset(patch + 14, 0x90, 5);
-    bool ok = kizi::patch_code(at, patch, 19);
-    swofty::log("[ai-tweaks] loose wheels %s (detach %llx, wheel vtable rva %llx, %.*s)", ok ? "ready" : "NOT installed",
+    swofty::log("[ai-tweaks] loose wheels ready (launcher hook, detach %llx, wheel vtable rva %llx, %.*s)",
                 (unsigned long long)at, (unsigned long long)(g_wheel_vt - base), int(loose_wheels.get().size()),
                 loose_wheels.get().data());
 }
@@ -2685,8 +3018,18 @@ std::atomic<DWORD> g_preset_shown{0};
 // Damage's own model is on (then both run: it adds its wall-hit damage, ours is never held back).
 std::atomic<DWORD> g_notice_t{0};
 std::atomic<const char *> g_notice_line{""};
+std::atomic<DWORD> g_fail_t{0};                    // 1.3.4: hook failure notice shown since
 void notice_tick()
 {
+    static bool fail_done = false;
+    if (!fail_done && g_hook_fail.load() && g_vehicles) {
+        for (int i = 0; i < 32 && !fail_done; i++) {
+            uint64_t v = 0;
+            fail_done = kizi::read(g_vehicles + i * 8, v) && v && human(v) && body_of(v);
+        }
+        if (fail_done)
+            g_fail_t = GetTickCount() | 1;
+    }
     static bool done = false;
     if (done || !g_vehicles || !GetModuleHandleA("terminal_damage_probe.dll"))
         return;
@@ -2715,6 +3058,15 @@ void paint_preset(SwoftyPaint *p, void *)
     float pad = 3 * px, gap = 4 * px, bh = 7 * px + 2 * pad;
     float bx = w * 0.012f, by = h * 0.11f;
     DWORD now = GetTickCount(), t0 = g_preset_shown.load();
+    if (DWORD f0 = g_fail_t.load(); f0 && now - f0 <= 12000) {   // 1.3.4: a hook could not be installed
+        std::string a = "CONTACT PHYSICS: A HOOK FAILED", b = "MOST OF IT IS OFF - RESTART THE GAME";
+        float nw = float(std::max(a.size(), b.size())) * 6 * px + 2 * pad - px, nh = 16 * px + 2 * pad;
+        swofty::overlay::rect(p, bx, by, nw, nh, 0x000000c8u);
+        swofty::overlay::rect(p, bx, by, px, nh, 0xffb000ffu);   // amber accent
+        osd::draw_text(p, bx + pad, by + pad, px, 0xffffffffu, a);
+        osd::draw_text(p, bx + pad, by + pad + 9 * px, px, 0xffd27fffu, b);
+        by += nh + 2 * px;
+    }
     if (DWORD n0 = g_notice_t.load(); n0 && now - n0 <= 7000) {   // 1.2.2: priority notice (notice_tick)
         std::string a = "CONTACT PHYSICS HAS PRIORITY", b = g_notice_line.load();
         float nw = float(std::max(a.size(), b.size())) * 6 * px + 2 * pad - px, nh = 16 * px + 2 * pad;
@@ -2846,6 +3198,13 @@ void worker()
         tick_traces();
         if (!g_ring)
             throw_tick();                          // no spin_worker: every 50 ms
+        if (tick % 600 == 0 && g_susp_seen) {
+            int seen = g_susp_seen.exchange(0), slow = g_susp_slow.exchange(0), body = g_susp_body.exchange(0);
+            swofty::log("[ai-tweaks] suspension damage from car hits, last 30 s: %d contact call(s) (%d under 2 m/s, %d not at a "
+                        "wheel), %d damage add(s), largest +%.0f %% of the break limit, %d corner(s) broken (%.*s)",
+                        seen, slow, body, g_susp_hits.exchange(0), double(g_susp_max.exchange(0)), g_susp_broke.exchange(0),
+                        int(car_hit_damage.get().size()), car_hit_damage.get().data());
+        }
         if (tick % 600 == 0 && g_loose)
             swofty::log("[ai-tweaks] loose wheels, last 30 s: %d wheel(s) came off without tethers, %d thrown clear of the car "
                         "(waited up to %lu ms for the game to finish the wheel, %d throw(s) made again, %d never ready)",
@@ -2856,11 +3215,22 @@ void worker()
                         "suspension(s) broken, %d kick(s) (largest sideways %.1f m/s), %d launch(es) (largest %.1f m/s up)",
                         g_rear_rolls.exchange(0), g_wing_on_tyre.exchange(0), g_rear_breaks.exchange(0), g_kicks.exchange(0),
                         double(g_kick_max.exchange(0)), g_launches.exchange(0), double(g_launch_max.exchange(0)));
+        if (tick % 600 == 0 && g_taps)
+            swofty::log("[ai-tweaks] rear tyre taps, last 30 s: %d car(s) twisted, largest +%.0f deg/s; results so far: %d spun, "
+                        "%d slid and caught, %d only wobbled (crashes %.*s)",
+                        g_taps.exchange(0), double(g_tap_max.exchange(0)), g_tap_spun.exchange(0), g_tap_slid.exchange(0),
+                        g_tap_caught.exchange(0), int(level_name().size()), level_name().data());
         if (tick % 6000 == 0)
             for (int k = 0; k < 4; k++)
                 preset_summary(k);
         if (tick % 600 == 0 && g_punctures)
-            swofty::log("[ai-tweaks] contact punctures, last 30 s: %d tyre(s)", g_punctures.exchange(0));
+            swofty::log("[ai-tweaks] contact punctures, last 30 s: %d tyre(s) (%d cut by a wing or bodywork, %d tyre on tyre) (%.*s)",
+                        g_punctures.exchange(0), g_punct_cut.exchange(0), g_punct_rub.exchange(0), int(puncture.get().size()),
+                        puncture.get().data());
+        if (tick % 600 == 0 && g_floor_hits)
+            swofty::log("[ai-tweaks] floor and sidepod damage from car hits, last 30 s: %d hit(s), largest +%.0f %% of a floor side (%.*s)",
+                        g_floor_hits.exchange(0), double(g_floor_max.exchange(0)), int(floor_damage.get().size()),
+                        floor_damage.get().data());
         if (tick % 600 == 0 && g_lifts)
             swofty::log("[ai-tweaks] wheel lift, last 30 s: %d car(s) lifted, largest %.1f m/s, steepest contact normal %.2f",
                         g_lifts.exchange(0), g_lift_max.exchange(0), g_ny_max.exchange(0));
@@ -2872,6 +3242,10 @@ void worker()
 }
 
 }  // namespace
+
+// 1.6.0: the contact sim's knight checks name cars and skip replays with this file's own helpers
+int sim::cfg::car_id(uint64_t veh) { return ::car_id(veh); }
+bool sim::cfg::replay() { return ::in_replay(); }
 
 void sim_lifted(uint64_t body, float dv)           // from kizi_contact_sim.hpp's hook (physics thread, g_spin_mx not held)
 {
@@ -2889,10 +3263,7 @@ SWOFTY_ON_LOAD
 {
     bool label = swofty::overlay::available() && swofty::overlay::on_paint(paint_preset) == swofty::overlay::Result::ok;
     swofty::log("[ai-tweaks] P key preset label %s", label ? "ready" : "not available (overlay off) - the log still shows the preset");
-    g_slot[0] = slot_of(ASSIST_B, "ai-tweaks: contact assist (inertia)");
-    g_slot[1] = slot_of(ASSIST_A, "ai-tweaks: contact assist (velocity)");
-    bool eq = install_equal_weight(kizi::scan_code(ASSIST_A, "ai-tweaks: contact mass ratio"), g_slot[1]);
-    swofty::log("[ai-tweaks] contact hook %s", eq ? "installed" : "NOT installed");
+    swofty::log("[ai-tweaks] contact hook installed (launcher site hook)");
     if (uintptr_t hit = kizi::scan_code("48 8D 05 ?? ?? ?? ?? 48 8B 0C F8 48 85 C9 0F 84 ?? ?? ?? ?? 4C 8B B1",
                                         "ai-tweaks: vehicle table")) {
         int32_t d = 0;
@@ -2916,7 +3287,9 @@ SWOFTY_ON_LOAD
     g_add_puncture = reinterpret_cast<AddPunctureFn>(
         kizi::scan_code("41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 4C 89 C7 89 D3 48 89 CE 48 8B 49 28 FF 15",
                         "ai-tweaks: add puncture"));
-    g_apply_impulse = reinterpret_cast<ApplyImpulseFn>(
+    g_apply_impulse = reinterpret_cast<ApplyImpulseFn>(swofty::api->resolve("Ne_PhysBody_ApplyImpulse"));   // 1.3.5 binding
+    if (!g_apply_impulse)
+        g_apply_impulse = reinterpret_cast<ApplyImpulseFn>(
         kizi::scan_code("56 48 83 EC 70 C5 78 29 54 24 60 C5 78 29 4C 24 50 C5 78 29 44 24 40 C5 F8 29 7C 24 30 C5 F8 29 74 "
                         "24 20 48 89 CE 8B 81 6C 04 00 00",
                         "ai-tweaks: apply impulse"));
@@ -2939,7 +3312,8 @@ SWOFTY_ON_LOAD
     swofty::log("[ai-tweaks] contact spin %s (%.*s, %.*s)", g_ring ? "ready" : "NOT available",
                 (int)contact_spin.get().size(), contact_spin.get().data(), (int)spin_who.get().size(),
                 spin_who.get().data());
-    sim::start();                                  // its hook does nothing until Physics mode is Realistic
+    if (!sim::start())                             // its hook does nothing until Physics mode is Realistic
+        hook_failed("rigid body contact");
     {
         auto r = swofty::events::on_frame(&aero_frame, nullptr);
         swofty::log("[ai-tweaks] aero (sideways + nose up): %s", r == swofty::events::Result::ok ? "ready" : "frame callback refused");
@@ -2948,4 +3322,13 @@ SWOFTY_ON_LOAD
                 (int)crashes.get().size(), crashes.get().data());
 }
 
-SWOFTY_ADDON()
+// 1.3.5: runs before the launcher installs our hooks, while the ASSIST_A bytes (where the contact site hook goes) are still the
+// game's own. Never refuses the addon: a missing slot only turns contact softening off.
+static bool before_hooks()
+{
+    g_slot[0] = slot_of(ASSIST_B, "ai-tweaks: contact assist (inertia)");
+    g_slot[1] = slot_of(ASSIST_A, "ai-tweaks: contact assist (velocity)");
+    return true;
+}
+
+SWOFTY_ADDON(before_hooks)
